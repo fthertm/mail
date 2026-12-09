@@ -26,6 +26,7 @@ describe('integration harness', () => {
 		expect(tables).toContain('outbound_send');
 		expect(tables).toContain('storage_cleanup');
 		expect(tables).toContain('resend_webhook_event');
+		expect(tables).toContain('pgp_key');
 	});
 
 	it('applies the ALTER-based migrations, not just the base tables', async () => {

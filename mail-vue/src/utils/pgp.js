@@ -1,0 +1,904 @@
+/**
+ * OpenPGP helpers (browser side).
+ *
+ * Every cryptographic operation of the PGP feature happens here, in the user's
+ * browser. The Worker only stores armored keys it can not read (see
+ * `mail-worker/src/service/pgp-key-service.js`), so it never sees a passphrase
+ * or a usable private key.
+ *
+ * This module is stateless on purpose: it never keeps an unlocked key. The Pinia
+ * store (`store/pgp.js`) owns those and wipes them on lock and on logout.
+ *
+ * Failures are `PgpError`s whose `code` is an i18n key — the same convention as
+ * `compose-validate.js` — so this file stays free of the translation layer and
+ * the UI decides how to word them.
+ *
+ * OpenPGP.js is large, so it is imported lazily: it only loads once the user
+ * opens the key manager, composes an encrypted/signed mail or reads a PGP mail.
+ */
+
+/** Shortest passphrase accepted for a stored private key (the backup lives in D1). */
+export const PGP_MIN_PASSPHRASE_LENGTH = 10
+
+/** Mirrors the Worker's per-key address cap (`PGP_LIMITS.MAX_KEY_EMAILS`). */
+export const PGP_MAX_KEY_EMAILS = 20
+
+// Strongest iterated-S2K count RFC 4880 can express (~65 MB hashed per try). The
+// private key is a backup stored server-side, so make guessing it as slow as the
+// format allows. Argon2 would be stronger still, but it needs WebAssembly and
+// the app's CSP does not allow `wasm-unsafe-eval`.
+const S2K_ITERATION_COUNT_BYTE = 255
+
+// Refuse to parse absurd pastes. A key (even with many certifications) is far
+// below this; the Worker caps what it stores much lower.
+const MAX_KEY_INPUT_CHARS = 1024 * 1024
+
+// Hard line limit of RFC 5322 is 998 octets; stay well below it when a text has
+// to survive a signature (see `wrapLongLines`).
+const MAX_SIGNED_LINE_OCTETS = 900
+
+export const PGP_ERROR = Object.freeze({
+  LOAD_FAILED: 'pgpErrLoadFailed',
+  KEY_PARSE: 'pgpErrKeyParse',
+  KEY_MULTIPLE: 'pgpErrKeyMultiple',
+  KEY_NOT_PUBLIC: 'pgpErrKeyNotPublic',
+  KEY_NOT_PRIVATE: 'pgpErrKeyNotPrivate',
+  KEY_EXPIRED: 'pgpErrKeyExpired',
+  KEY_REVOKED: 'pgpErrKeyRevoked',
+  KEY_NO_ENCRYPTION: 'pgpErrKeyNoEncryption',
+  KEY_NO_SIGNING: 'pgpErrKeyNoSigning',
+  KEY_NO_EMAIL: 'pgpErrKeyNoEmail',
+  KEY_PROTECTION_UNSUPPORTED: 'pgpErrKeyProtection',
+  KEY_NO_SECRET: 'pgpErrKeyNoSecret',
+  KEY_PROTECT_FAILED: 'pgpErrKeyProtectFailed',
+  KEY_UNLOCK_FAILED: 'pgpErrKeyUnlockFailed',
+  KEY_LOCKED: 'pgpErrKeyLocked',
+  GENERATE_FAILED: 'pgpErrGenerateFailed',
+  EMAIL_INVALID: 'pgpErrEmailInvalid',
+  PASSPHRASE_SHORT: 'pgpErrPassphraseShort',
+  PASSPHRASE_WRONG: 'pgpErrPassphraseWrong',
+  PASSPHRASE_REQUIRED: 'pgpErrPassphraseRequired',
+  NO_RECIPIENT_KEY: 'pgpErrNoRecipientKey',
+  RECIPIENT_KEY_UNUSABLE: 'pgpErrRecipientKey',
+  ENCRYPT_FAILED: 'pgpErrEncryptFailed',
+  SIGN_FAILED: 'pgpErrSignFailed',
+  MESSAGE_PARSE: 'pgpErrMessageParse',
+  NOT_FOR_YOU: 'pgpErrNotForYou',
+  DECRYPT_FAILED: 'pgpErrDecryptFailed',
+  MESSAGE_DAMAGED: 'pgpErrMessageDamaged',
+  NO_OWN_KEY: 'pgpErrNoOwnKey',
+  CANCELLED: 'pgpErrCancelled',
+  SERVER_CONFLICT: 'pgpErrServerConflict',
+  SERVER_FAILED: 'pgpErrServerFailed',
+})
+
+export const SIGNATURE_STATUS = Object.freeze({
+  VALID: 'valid',
+  INVALID: 'invalid',
+  UNKNOWN: 'unknown',
+  NONE: 'none',
+})
+
+export class PgpError extends Error {
+  /**
+   * @param {string} code one of PGP_ERROR (an i18n key)
+   * @param {{ cause?: unknown, detail?: unknown }} [extra] `cause` is the
+   *   underlying library error (for debugging only, never shown), `detail`
+   *   carries data the UI may interpolate (for example the offending recipient).
+   */
+  constructor(code, { cause, detail } = {}) {
+    super(code)
+    this.name = 'PgpError'
+    this.code = code
+    if (cause !== undefined) this.cause = cause
+    if (detail !== undefined) this.detail = detail
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Library loading                                                           */
+/* ------------------------------------------------------------------------ */
+
+let loading = null
+
+/** Load OpenPGP.js once. A failed load (offline, blocked chunk) can be retried. */
+export function loadOpenPgp() {
+  if (!loading) {
+    loading = import('openpgp')
+      .then((module) => (typeof module.readKey === 'function' ? module : module.default))
+      .catch((cause) => {
+        loading = null
+        throw new PgpError(PGP_ERROR.LOAD_FAILED, { cause })
+      })
+  }
+  return loading
+}
+
+/* ------------------------------------------------------------------------ */
+/* Small pure helpers                                                        */
+/* ------------------------------------------------------------------------ */
+
+const CONTROL = /[\u0000-\u001F\u007F-\u009F]/u
+const ADDRESS_SPECIALS = /[\s<>(),;:\\"[\]]/u
+
+export function normalizeKeyEmail(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : ''
+}
+
+/**
+ * Same rules as the Worker's `isMailbox()`. An address the Worker would reject
+ * must never be sent as key metadata, or one odd user ID would make the whole
+ * key un-importable.
+ */
+export function isKeyEmail(value) {
+  if (typeof value !== 'string' || CONTROL.test(value) || value !== value.trim() || value.length > 254) return false
+  const at = value.lastIndexOf('@')
+  if (at < 1 || at !== value.indexOf('@') || at > 64 || at === value.length - 1) return false
+  const local = value.slice(0, at)
+  const domain = value.slice(at + 1)
+  return (
+    !ADDRESS_SPECIALS.test(local) &&
+    !ADDRESS_SPECIALS.test(domain) &&
+    domain.includes('.') &&
+    !domain.startsWith('.') &&
+    !domain.endsWith('.')
+  )
+}
+
+/** `ABCD1234…` → `ABCD 1234 …` for display and out-of-band comparison. */
+export function formatFingerprint(fingerprint) {
+  const hex = String(fingerprint || '').replace(/\s+/g, '').toUpperCase()
+  return hex.replace(/(.{4})(?=.)/g, '$1 ')
+}
+
+/** The 16 hex digits people usually call the "long key ID". */
+export function shortKeyId(fingerprint) {
+  return String(fingerprint || '').replace(/\s+/g, '').toUpperCase().slice(-16)
+}
+
+const CURVE_LABEL = {
+  ed25519Legacy: 'Ed25519',
+  curve25519Legacy: 'Curve25519',
+  nistP256: 'NIST P-256',
+  nistP384: 'NIST P-384',
+  nistP521: 'NIST P-521',
+  secp256k1: 'secp256k1',
+  brainpoolP256r1: 'Brainpool P-256',
+  brainpoolP384r1: 'Brainpool P-384',
+  brainpoolP512r1: 'Brainpool P-512',
+}
+
+function algorithmLabel({ algorithm = '', bits, curve } = {}) {
+  if (algorithm.startsWith('rsa')) return `RSA ${bits || ''}`.trim()
+  if (algorithm === 'eddsaLegacy' || algorithm === 'ed25519') return 'Ed25519'
+  if (algorithm === 'ed448') return 'Ed448'
+  if (curve) return CURVE_LABEL[curve] || curve
+  return algorithm
+}
+
+// A display name goes into the key's user ID, which the OpenPGP.js parser
+// treats as an RFC 2822 address: angle brackets, quotes and parentheses would
+// change how it is read.
+function cleanUserName(value) {
+  return String(value ?? '')
+    .replace(/[<>()"\\\u0000-\u001F\u007F-\u009F]/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, 100)
+}
+
+function assertPassphrase(passphrase) {
+  if (typeof passphrase !== 'string' || [...passphrase].length < PGP_MIN_PASSPHRASE_LENGTH) {
+    throw new PgpError(PGP_ERROR.PASSPHRASE_SHORT)
+  }
+}
+
+/**
+ * Break lines that are too long for a signed plain-text mail.
+ *
+ * A cleartext signature covers the text byte for byte, but a mail path that
+ * hits the 998-octet line limit may fold the line and silently invalidate it.
+ * Only the rare oversized line is touched, and it is broken at a space when it
+ * can be, so the text still reads naturally.
+ */
+export function wrapLongLines(text, maxOctets = MAX_SIGNED_LINE_OCTETS) {
+  const encoder = new TextEncoder()
+  const octets = (value) => encoder.encode(value).length
+  return String(text ?? '')
+    .split('\n')
+    .map((line) => {
+      if (octets(line) <= maxOctets) return line
+      const out = []
+      let rest = line
+      while (octets(rest) > maxOctets) {
+        // Longest prefix (by code point) that still fits.
+        const points = [...rest]
+        let size = 0
+        let count = 0
+        while (count < points.length && size + octets(points[count]) <= maxOctets) {
+          size += octets(points[count])
+          count += 1
+        }
+        if (count === 0) count = 1 // a limit smaller than one character must still make progress
+        let cut = count
+        const space = points.slice(0, count).lastIndexOf(' ')
+        if (space > count / 2) cut = space + 1 // keep the break after the space
+        out.push(points.slice(0, cut).join('').trimEnd())
+        rest = points.slice(cut).join('')
+      }
+      out.push(rest)
+      return out.join('\n')
+    })
+    .join('\n')
+}
+
+/* ------------------------------------------------------------------------ */
+/* Armor scanning (no OpenPGP.js needed)                                     */
+/* ------------------------------------------------------------------------ */
+
+const BEGIN_MESSAGE = /^-----BEGIN PGP MESSAGE-----[ \t]*$/
+const END_MESSAGE = /^-----END PGP MESSAGE-----[ \t]*$/
+const BEGIN_SIGNED = /^-----BEGIN PGP SIGNED MESSAGE-----[ \t]*$/
+const END_SIGNATURE = /^-----END PGP SIGNATURE-----[ \t]*$/
+const ANY_BEGIN = /^-----BEGIN PGP /
+const BEGIN_SIGNATURE = /^-----BEGIN PGP SIGNATURE-----[ \t]*$/
+
+/**
+ * Find the first inline PGP block of a text body.
+ *
+ * The scan is line based and anchored at the start of a line, so a quoted copy
+ * (`> -----BEGIN…`) and a dash-escaped line inside a signed text
+ * (`- -----BEGIN…`) are never mistaken for a block.
+ *
+ * Lines of an encrypted block are trimmed: armor ignores whitespace, and
+ * HTML-to-text conversion likes to add it. The lines of a signed block keep
+ * their leading whitespace (it is part of the signed text); only trailing
+ * whitespace goes, which OpenPGP.js canonicalizes away anyway.
+ *
+ * @returns {{ kind: 'message'|'signed', armored: string, before: string, after: string } | null}
+ */
+export function findPgpBlock(text) {
+  if (typeof text !== 'string' || !text.includes('-----BEGIN PGP')) return null
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
+
+  for (let start = 0; start < lines.length; start += 1) {
+    const head = lines[start].trimEnd()
+    const kind = BEGIN_MESSAGE.test(head) ? 'message' : BEGIN_SIGNED.test(head) ? 'signed' : null
+    if (!kind) continue
+
+    const isEnd = kind === 'message' ? END_MESSAGE : END_SIGNATURE
+    let end = -1
+    let interrupted = -1
+    for (let i = start + 1; i < lines.length; i += 1) {
+      const line = lines[i].trimEnd()
+      if (isEnd.test(line)) {
+        end = i
+        break
+      }
+      // Another armor header before the end line: this block was cut short. (A
+      // signed block legitimately contains its own SIGNATURE header.)
+      if (ANY_BEGIN.test(line) && !(kind === 'signed' && BEGIN_SIGNATURE.test(line))) {
+        interrupted = i
+        break
+      }
+    }
+    // An unterminated block is not a block; resume the scan where it was cut
+    // off, so a complete block after it is still found.
+    if (end === -1) {
+      if (interrupted !== -1) start = interrupted - 1
+      continue
+    }
+
+    const body = lines.slice(start, end + 1).map((line) => (kind === 'message' ? line.trim() : line.trimEnd()))
+    return {
+      kind,
+      armored: body.join('\n'),
+      before: lines.slice(0, start).join('\n').trim(),
+      after: lines.slice(end + 1).join('\n').trim(),
+    }
+  }
+  return null
+}
+
+const KEY_BLOCK = /-----BEGIN PGP (PUBLIC|PRIVATE) KEY BLOCK-----[\s\S]*?-----END PGP \1 KEY BLOCK-----/g
+
+/** Exactly one armored key block out of whatever the user pasted or dropped. */
+function extractKeyBlock(input) {
+  const text = String(input ?? '').replace(/\r\n?/g, '\n')
+  if (!text.trim() || text.length > MAX_KEY_INPUT_CHARS) throw new PgpError(PGP_ERROR.KEY_PARSE)
+  const blocks = [...text.matchAll(KEY_BLOCK)]
+  if (blocks.length === 0) throw new PgpError(PGP_ERROR.KEY_PARSE)
+  if (blocks.length > 1) throw new PgpError(PGP_ERROR.KEY_MULTIPLE)
+  return { type: blocks[0][1] === 'PRIVATE' ? 'private' : 'public', armored: blocks[0][0] }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Key parsing and description                                               */
+/* ------------------------------------------------------------------------ */
+
+async function readSingleKey(openpgp, input, expected) {
+  const { type, armored } = extractKeyBlock(input)
+  if (expected === 'public' && type !== 'public') throw new PgpError(PGP_ERROR.KEY_NOT_PUBLIC)
+  if (expected === 'private' && type !== 'private') throw new PgpError(PGP_ERROR.KEY_NOT_PRIVATE)
+
+  let keys
+  try {
+    keys = await openpgp.readKeys({ armoredKeys: armored })
+  } catch (cause) {
+    throw new PgpError(PGP_ERROR.KEY_PARSE, { cause })
+  }
+  // One block may still hold several concatenated keys; `readKey` would quietly
+  // keep only the first, so the count is checked here.
+  if (keys.length > 1) throw new PgpError(PGP_ERROR.KEY_MULTIPLE)
+  if (keys.length === 0) throw new PgpError(PGP_ERROR.KEY_PARSE)
+  return keys[0]
+}
+
+// Only addresses from user IDs whose self-certification is valid (not revoked,
+// not expired) are recorded as lookup metadata for the key.
+async function collectUserIds(key) {
+  const userIds = []
+  const emails = []
+  for (const user of key.users) {
+    const packet = user.userID
+    if (!packet) continue // a photo / attribute packet, not an identity
+    try {
+      await user.verify()
+    } catch {
+      continue
+    }
+    userIds.push(packet.userID)
+    const email = normalizeKeyEmail(packet.email)
+    if (isKeyEmail(email) && !emails.includes(email)) emails.push(email)
+  }
+  return { userIds: userIds.slice(0, PGP_MAX_KEY_EMAILS), emails: emails.slice(0, PGP_MAX_KEY_EMAILS) }
+}
+
+/**
+ * Facts about one key, JSON-serializable.
+ *
+ * `publicKey` is the armored public part with third-party certifications
+ * removed: they are irrelevant for encrypting or verifying, and a key with
+ * thousands of them would exceed what the Worker stores.
+ */
+async function describeKey(key) {
+  const publicPart = key.toPublic()
+  publicPart.users.forEach((user) => {
+    user.otherCertifications = []
+  })
+
+  let expiry
+  try {
+    expiry = await key.getExpirationTime()
+  } catch (cause) {
+    // No valid self-certified user ID at all: the key can not be used.
+    throw new PgpError(PGP_ERROR.KEY_PARSE, { cause })
+  }
+  const expiresAt = expiry instanceof Date ? expiry : null
+  const { userIds, emails } = await collectUserIds(key)
+  const fingerprint = key.getFingerprint().toUpperCase()
+
+  return {
+    fingerprint,
+    keyId: shortKeyId(fingerprint),
+    emails,
+    userIds,
+    algorithm: algorithmLabel(key.getAlgorithmInfo()),
+    createdAt: key.getCreationTime().toISOString(),
+    expiresAt: expiresAt ? expiresAt.toISOString() : null,
+    expired: Boolean(expiresAt && expiresAt.getTime() <= Date.now()),
+    revoked: await key.isRevoked().catch(() => false),
+    canEncrypt: await key.getEncryptionKey().then(() => true, () => false),
+    canSign: await key.getSigningKey().then(() => true, () => false),
+    publicKey: publicPart.armor(),
+  }
+}
+
+/** Read and describe one public key. Does not judge whether it may be imported. */
+export async function describePublicKey(input) {
+  const openpgp = await loadOpenPgp()
+  return describeKey(await readSingleKey(openpgp, input, 'public'))
+}
+
+/**
+ * Validate a correspondent's key for the contact directory.
+ *
+ * A private key is refused (it would be pasted by mistake and must never reach
+ * the server in that role), as is a revoked key or one with no usable address.
+ * An expired key is accepted — the sender may renew it later — and the caller
+ * warns about it.
+ */
+export async function importPublicKey(input) {
+  const info = await describePublicKey(input)
+  if (info.revoked) throw new PgpError(PGP_ERROR.KEY_REVOKED)
+  if (!info.emails.length) throw new PgpError(PGP_ERROR.KEY_NO_EMAIL)
+  if (!info.canEncrypt && !info.canSign && !info.expired) throw new PgpError(PGP_ERROR.KEY_NO_ENCRYPTION)
+  return info
+}
+
+/** What a `/pgp/add` request carries for a key. */
+export function toKeyPayload(info, kind, privateKey = '') {
+  const payload = { kind, fingerprint: info.fingerprint, emails: info.emails, publicKey: info.publicKey }
+  if (kind === 'own') payload.privateKey = privateKey
+  return payload
+}
+
+/* ------------------------------------------------------------------------ */
+/* Own keys: generate, import, unlock, re-protect                            */
+/* ------------------------------------------------------------------------ */
+
+function secretPackets(key) {
+  return [key.keyPacket, ...key.subkeys.map((subkey) => subkey.keyPacket)]
+}
+
+// GnuPG can export a secret key whose primary key is only a stub ("gnu-dummy",
+// the usual layout when the primary key lives offline). The subkeys are what
+// decrypts and signs, so a stub is skipped rather than refused.
+const isStub = (packet) => packet.s2k?.type === 'gnu-dummy'
+
+function liveSecretPackets(key) {
+  return secretPackets(key).filter((packet) => !isStub(packet))
+}
+
+function assertUsableSecretMaterial(key) {
+  const live = liveSecretPackets(key)
+  if (live.length === 0) throw new PgpError(PGP_ERROR.KEY_NO_SECRET)
+  // Argon2 needs WebAssembly, which the CSP does not allow. Say so up front
+  // instead of failing deep inside the library with an opaque error.
+  if (live.some((packet) => packet.s2k?.type === 'argon2')) {
+    throw new PgpError(PGP_ERROR.KEY_PROTECTION_UNSUPPORTED)
+  }
+}
+
+async function decryptPrivateKey(openpgp, key, passphrase) {
+  if (typeof passphrase !== 'string' || passphrase === '') throw new PgpError(PGP_ERROR.PASSPHRASE_REQUIRED)
+  try {
+    return await openpgp.decryptKey({ privateKey: key, passphrase })
+  } catch (cause) {
+    if (/Incorrect key passphrase/i.test(String(cause?.message))) {
+      throw new PgpError(PGP_ERROR.PASSPHRASE_WRONG, { cause })
+    }
+    throw new PgpError(PGP_ERROR.KEY_UNLOCK_FAILED, { cause })
+  }
+}
+
+/**
+ * Encrypt a decrypted private key under `passphrase` and return its armor.
+ *
+ * The server can not tell a protected key from a bare one, so this is the
+ * last line of defence: the armor is parsed again and every real secret
+ * packet must be protected before it is handed back for upload.
+ */
+async function armorProtected(openpgp, privateKey, passphrase) {
+  let armored
+  try {
+    const protectedKey = await openpgp.encryptKey({
+      privateKey,
+      passphrase,
+      config: { s2kIterationCountByte: S2K_ITERATION_COUNT_BYTE },
+    })
+    armored = protectedKey.armor()
+    const check = await openpgp.readPrivateKeys({ armoredKeys: armored })
+    if (check.length !== 1 || liveSecretPackets(check[0]).some((packet) => packet.isDecrypted())) {
+      throw new Error('private key is not protected')
+    }
+  } catch (cause) {
+    throw new PgpError(PGP_ERROR.KEY_PROTECT_FAILED, { cause })
+  }
+  return armored
+}
+
+/**
+ * Create a key pair for `email`.
+ *
+ * `ecc` makes a classic (RFC 4880) Ed25519 + Curve25519 key, which GnuPG,
+ * Thunderbird and every other client understands; OpenPGP.js's own
+ * `curve25519` type would produce RFC 9580 keys that older software rejects.
+ * `rsa` makes a 4096-bit key for people who need it.
+ *
+ * @returns the payload for `/pgp/add` plus the unlocked key (never upload it),
+ *   the revocation certificate (offer it for download) and the key facts.
+ */
+export async function generateOwnKey({ name = '', email, passphrase, algorithm = 'ecc' } = {}) {
+  const address = normalizeKeyEmail(email)
+  if (!isKeyEmail(address)) throw new PgpError(PGP_ERROR.EMAIL_INVALID)
+  assertPassphrase(passphrase)
+
+  const openpgp = await loadOpenPgp()
+  const userID = { email: address }
+  const displayName = cleanUserName(name)
+  if (displayName) userID.name = displayName
+
+  let generated
+  try {
+    generated = await openpgp.generateKey({
+      ...(algorithm === 'rsa' ? { type: 'rsa', rsaBits: 4096 } : { type: 'ecc', curve: 'curve25519Legacy' }),
+      userIDs: [userID],
+      format: 'object',
+    })
+  } catch (cause) {
+    throw new PgpError(PGP_ERROR.GENERATE_FAILED, { cause })
+  }
+
+  const unlocked = generated.privateKey
+  const info = await describeKey(unlocked)
+  const privateKey = await armorProtected(openpgp, unlocked, passphrase)
+  return {
+    payload: toKeyPayload(info, 'own', privateKey),
+    info,
+    unlocked,
+    revocationCertificate: generated.revocationCertificate,
+  }
+}
+
+/**
+ * Bring an existing private key (for example exported from GnuPG).
+ *
+ * The key is always re-protected before it leaves the browser: with
+ * `passphrase` if given, otherwise with the passphrase it already had. That
+ * makes every stored key use the same WebAssembly-free protection and enforces
+ * the minimum passphrase length even for a key that arrived with a weak one or
+ * with none.
+ */
+export async function importOwnKey({ armoredKey, currentPassphrase = '', passphrase = '' } = {}) {
+  const openpgp = await loadOpenPgp()
+  const key = await readSingleKey(openpgp, armoredKey, 'private')
+  assertUsableSecretMaterial(key)
+
+  const live = liveSecretPackets(key)
+  const protectedCount = live.filter((packet) => !packet.isDecrypted()).length
+  let unlocked = key
+  if (protectedCount === live.length) {
+    unlocked = await decryptPrivateKey(openpgp, key, currentPassphrase)
+  } else if (protectedCount !== 0) {
+    // Some packets protected, some not: the library can not unlock that.
+    throw new PgpError(PGP_ERROR.KEY_PROTECTION_UNSUPPORTED)
+  }
+
+  const next = passphrase || currentPassphrase
+  assertPassphrase(next)
+
+  const info = await describeKey(unlocked)
+  if (!info.emails.length) throw new PgpError(PGP_ERROR.KEY_NO_EMAIL)
+  // Decrypting old mail must keep working with an expired key, so the date is
+  // ignored here; what matters is that some key can decrypt at all.
+  try {
+    await unlocked.getDecryptionKeys(undefined, null)
+  } catch (cause) {
+    throw new PgpError(PGP_ERROR.KEY_NO_ENCRYPTION, { cause })
+  }
+
+  const privateKey = await armorProtected(openpgp, unlocked, next)
+  return { payload: toKeyPayload(info, 'own', privateKey), info, unlocked }
+}
+
+/**
+ * Unlock a stored private key. The returned key object holds secret material:
+ * keep it out of reactive state and call `wipeUnlockedKey` when done.
+ */
+export async function unlockOwnKey({ privateKey, passphrase }) {
+  const openpgp = await loadOpenPgp()
+  const key = await readSingleKey(openpgp, privateKey, 'private')
+  assertUsableSecretMaterial(key)
+  return decryptPrivateKey(openpgp, key, passphrase)
+}
+
+/** Re-encrypt a stored private key under a new passphrase. */
+export async function changeKeyPassphrase({ privateKey, currentPassphrase, newPassphrase }) {
+  assertPassphrase(newPassphrase)
+  const openpgp = await loadOpenPgp()
+  const key = await readSingleKey(openpgp, privateKey, 'private')
+  assertUsableSecretMaterial(key)
+  const unlocked = await decryptPrivateKey(openpgp, key, currentPassphrase)
+  return { privateKey: await armorProtected(openpgp, unlocked, newPassphrase), unlocked }
+}
+
+/** Best-effort zeroing of a key's secret parameters (idle lock, logout). */
+export function wipeUnlockedKey(key) {
+  if (!key) return
+  try {
+    for (const packet of secretPackets(key)) packet.clearPrivateParams?.()
+  } catch {
+    // The key object is about to be dropped; failing to scrub it must not block that.
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Encrypting and signing                                                    */
+/* ------------------------------------------------------------------------ */
+
+// A recipient may be an armored public key (from the directory) or an OpenPGP.js
+// key object (the user's own unlocked key, for the copy kept in Sent).
+async function toPublicKeyObject(openpgp, item) {
+  if (item && typeof item === 'object' && typeof item.toPublic === 'function') return item.toPublic()
+  return readSingleKey(openpgp, item, 'public')
+}
+
+async function loadEncryptionKeys(openpgp, publicKeys) {
+  const seen = new Set()
+  const keys = []
+  for (const item of publicKeys || []) {
+    const key = await toPublicKeyObject(openpgp, item)
+    const fingerprint = key.getFingerprint()
+    if (seen.has(fingerprint)) continue
+    seen.add(fingerprint)
+    try {
+      await key.getEncryptionKey()
+    } catch (cause) {
+      const info = await describeKey(key).catch(() => null)
+      throw new PgpError(PGP_ERROR.RECIPIENT_KEY_UNUSABLE, {
+        cause,
+        detail: {
+          fingerprint: fingerprint.toUpperCase(),
+          emails: info?.emails || [],
+          reason: info?.revoked
+            ? PGP_ERROR.KEY_REVOKED
+            : info?.expired
+              ? PGP_ERROR.KEY_EXPIRED
+              : PGP_ERROR.KEY_NO_ENCRYPTION,
+        },
+      })
+    }
+    keys.push(key)
+  }
+  if (!keys.length) throw new PgpError(PGP_ERROR.NO_RECIPIENT_KEY)
+  return keys
+}
+
+async function assertSigningKey(signingKey) {
+  if (!signingKey || !signingKey.isDecrypted?.()) throw new PgpError(PGP_ERROR.KEY_LOCKED)
+  try {
+    await signingKey.getSigningKey()
+  } catch (cause) {
+    throw new PgpError(PGP_ERROR.KEY_NO_SIGNING, { cause })
+  }
+}
+
+/**
+ * Whether a public key can receive encrypted mail right now, without throwing.
+ * Used by the composer to show a status next to every recipient.
+ *
+ * @returns {Promise<{ usable: boolean, reason?: string, info?: object }>}
+ */
+export async function checkEncryptionKey(armoredPublicKey) {
+  try {
+    const info = await describePublicKey(armoredPublicKey)
+    if (info.canEncrypt) return { usable: true, info }
+    return {
+      usable: false,
+      info,
+      reason: info.revoked ? PGP_ERROR.KEY_REVOKED : info.expired ? PGP_ERROR.KEY_EXPIRED : PGP_ERROR.KEY_NO_ENCRYPTION,
+    }
+  } catch (error) {
+    return { usable: false, reason: error instanceof PgpError ? error.code : PGP_ERROR.KEY_PARSE }
+  }
+}
+
+/**
+ * Encrypt (and optionally sign) a text for several recipients.
+ *
+ * Nobody is skipped: if any recipient key is unusable the whole call fails with
+ * `RECIPIENT_KEY_UNUSABLE`, because a message that quietly leaves one reader
+ * out — or worse, goes to them in the clear — is the wrong default.
+ * `wildcard` hides the recipients' key IDs, which is what Bcc needs.
+ */
+export async function encryptText({ text, publicKeys, signingKey = null, wildcard = false }) {
+  const openpgp = await loadOpenPgp()
+  const encryptionKeys = await loadEncryptionKeys(openpgp, publicKeys)
+  if (signingKey) await assertSigningKey(signingKey)
+  try {
+    return await openpgp.encrypt({
+      message: await openpgp.createMessage({ text: String(text ?? '') }),
+      encryptionKeys,
+      signingKeys: signingKey || undefined,
+      wildcard,
+      format: 'armored',
+    })
+  } catch (cause) {
+    throw new PgpError(PGP_ERROR.ENCRYPT_FAILED, { cause })
+  }
+}
+
+/** Encrypt raw bytes (an attachment). The result is a binary `.pgp` file. */
+export async function encryptBytes({ data, filename = '', publicKeys, signingKey = null, wildcard = false }) {
+  const openpgp = await loadOpenPgp()
+  const encryptionKeys = await loadEncryptionKeys(openpgp, publicKeys)
+  if (signingKey) await assertSigningKey(signingKey)
+  try {
+    return await openpgp.encrypt({
+      message: await openpgp.createMessage({ binary: data, filename: filename || undefined }),
+      encryptionKeys,
+      signingKeys: signingKey || undefined,
+      wildcard,
+      format: 'binary',
+    })
+  } catch (cause) {
+    throw new PgpError(PGP_ERROR.ENCRYPT_FAILED, { cause })
+  }
+}
+
+/** Clear-sign a text (readable by anyone, verifiable by whoever has the key). */
+export async function signText({ text, signingKey }) {
+  const openpgp = await loadOpenPgp()
+  await assertSigningKey(signingKey)
+  try {
+    return await openpgp.sign({
+      message: await openpgp.createCleartextMessage({ text: wrapLongLines(String(text ?? '')) }),
+      signingKeys: signingKey,
+      format: 'armored',
+    })
+  } catch (cause) {
+    throw new PgpError(PGP_ERROR.SIGN_FAILED, { cause })
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Decrypting and verifying                                                  */
+/* ------------------------------------------------------------------------ */
+
+async function parseVerificationKeys(openpgp, items) {
+  const keys = []
+  for (const item of items || []) {
+    try {
+      keys.push(await toPublicKeyObject(openpgp, item))
+    } catch {
+      // A contact key that no longer parses must not stop a message being read;
+      // the signature just ends up "unknown".
+    }
+  }
+  return keys
+}
+
+function fingerprintForKeyId(keys, keyID) {
+  for (const key of keys) {
+    if (key.getKeys(keyID).length) return key.getFingerprint().toUpperCase()
+  }
+  return ''
+}
+
+const STATUS_RANK = { [SIGNATURE_STATUS.INVALID]: 3, [SIGNATURE_STATUS.VALID]: 2, [SIGNATURE_STATUS.UNKNOWN]: 1 }
+
+/**
+ * Collapse the signatures of a message into one verdict.
+ *
+ * Priority is invalid > valid > unknown > none: a single bad signature taints
+ * the message even if another one checks out, and a signature by a key the user
+ * does not have is "unknown", never "valid".
+ */
+async function summarizeSignatures(signatures, verificationKeys) {
+  if (!signatures?.length) return { status: SIGNATURE_STATUS.NONE }
+  let summary = null
+  for (const signature of signatures) {
+    const keyId = signature.keyID?.toHex?.() || ''
+    let entry
+    try {
+      await signature.verified
+      entry = {
+        status: SIGNATURE_STATUS.VALID,
+        keyId,
+        fingerprint: fingerprintForKeyId(verificationKeys, signature.keyID),
+      }
+    } catch (error) {
+      const reason = String(error?.message || error)
+      // OpenPGP.js reports "no matching verification key" as a failed signature;
+      // tell that apart from a signature that really does not match.
+      entry = {
+        status: /Could not find signing key/i.test(reason) ? SIGNATURE_STATUS.UNKNOWN : SIGNATURE_STATUS.INVALID,
+        keyId,
+        reason,
+      }
+    }
+    if (!summary || STATUS_RANK[entry.status] > STATUS_RANK[summary.status]) summary = entry
+  }
+  return summary
+}
+
+function classifyDecryptError(cause) {
+  const reason = String(cause?.message || cause)
+  if (/No decryption key packets found|Session key decryption failed/i.test(reason)) {
+    return new PgpError(PGP_ERROR.NOT_FOR_YOU, { cause })
+  }
+  if (/Modification detected|Integrity|authentication/i.test(reason)) {
+    return new PgpError(PGP_ERROR.MESSAGE_DAMAGED, { cause })
+  }
+  return new PgpError(PGP_ERROR.DECRYPT_FAILED, { cause })
+}
+
+// Inline mail carries armor (text); an encrypted attachment (`.pgp`) is raw bytes.
+async function readArmoredMessage(openpgp, input) {
+  try {
+    return input instanceof Uint8Array
+      ? await openpgp.readMessage({ binaryMessage: input })
+      : await openpgp.readMessage({ armoredMessage: String(input ?? '') })
+  } catch (cause) {
+    throw new PgpError(PGP_ERROR.MESSAGE_PARSE, { cause })
+  }
+}
+
+/**
+ * Which of the candidate keys could open `armored`.
+ *
+ * @param {string} armored an encrypted message
+ * @param {Array<{ id: unknown, publicKey: string }>} candidates
+ * @returns {Promise<unknown[]>} the `id`s of the keys the message is addressed
+ *   to. A message with hidden recipients (Bcc) matches every candidate, since
+ *   there is no way to tell which one it is for without trying.
+ */
+export async function selectKeysForMessage(armored, candidates) {
+  const openpgp = await loadOpenPgp()
+  const message = await readArmoredMessage(openpgp, armored)
+  const keyIds = message.getEncryptionKeyIDs()
+  const matches = []
+  for (const candidate of candidates || []) {
+    try {
+      const key = await readSingleKey(openpgp, candidate.publicKey, 'public')
+      // `getKeys` treats an all-zero (hidden) key ID as matching every key.
+      if (keyIds.some((keyId) => key.getKeys(keyId).length > 0)) matches.push(candidate.id)
+    } catch {
+      // An unreadable stored key just can not be matched.
+    }
+  }
+  return matches
+}
+
+/**
+ * Decrypt an armored message.
+ *
+ * @param {object} options
+ * @param {string|Uint8Array} options.armored the `-----BEGIN PGP MESSAGE-----`
+ *   block, or the raw bytes of an encrypted file
+ * @param {object[]} options.privateKeys unlocked OpenPGP.js private keys
+ * @param {Array<string|object>} [options.verificationKeys] public keys of the
+ *   expected signer (armored or key objects)
+ * @param {boolean} [options.binary] return bytes instead of text (PGP/MIME,
+ *   attachments)
+ * @returns {Promise<{ data: string|Uint8Array, filename: string, signature: object }>}
+ */
+export async function decryptMessage({ armored, privateKeys, verificationKeys = [], binary = false }) {
+  const openpgp = await loadOpenPgp()
+  const keys = (privateKeys || []).filter((key) => key?.isDecrypted?.())
+  if (!keys.length) throw new PgpError(PGP_ERROR.KEY_LOCKED)
+
+  const message = await readArmoredMessage(openpgp, armored)
+  const verifiers = await parseVerificationKeys(openpgp, verificationKeys)
+  let result
+  try {
+    result = await openpgp.decrypt({
+      message,
+      decryptionKeys: keys,
+      verificationKeys: verifiers,
+      format: binary ? 'binary' : 'utf8',
+    })
+  } catch (cause) {
+    throw classifyDecryptError(cause)
+  }
+  return {
+    data: result.data,
+    filename: result.filename || '',
+    signature: await summarizeSignatures(result.signatures, verifiers),
+  }
+}
+
+/**
+ * Verify a clear-signed block. `text` is the signed text with dash-escaping
+ * undone — what the sender actually wrote — whatever the verdict.
+ *
+ * @returns {Promise<{ text: string, signature: object }>}
+ */
+export async function verifyCleartext({ armored, verificationKeys = [] }) {
+  const openpgp = await loadOpenPgp()
+  let message
+  try {
+    message = await openpgp.readCleartextMessage({ cleartextMessage: String(armored ?? '') })
+  } catch (cause) {
+    throw new PgpError(PGP_ERROR.MESSAGE_PARSE, { cause })
+  }
+  const verifiers = await parseVerificationKeys(openpgp, verificationKeys)
+  let result
+  try {
+    result = await openpgp.verify({ message, verificationKeys: verifiers })
+  } catch (cause) {
+    throw new PgpError(PGP_ERROR.MESSAGE_PARSE, { cause })
+  }
+  return { text: message.getText(), signature: await summarizeSignatures(result.signatures, verifiers) }
+}

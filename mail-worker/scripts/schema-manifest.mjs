@@ -15,6 +15,8 @@ export const REQUIRED_TABLES = Object.freeze([
 	'auth_session', 'user_security_settings',
 	// v3.14 preferences
 	'user_preferences',
+	// v3.25 OpenPGP key store
+	'pgp_key',
 	// v3.16 – v3.23 outbound lifecycle, cleanup and webhook processing
 	'outbound_send', 'outbound_send_snapshot', 'outbound_send_attachment',
 	'storage_cleanup', 'resend_webhook_event', 'resend_recipient_delivery',
@@ -31,6 +33,7 @@ export const REQUIRED_COLUMNS = Object.freeze({
 	],
 	attachments: ['send_operation_id', 'send_ordinal'],
 	user_preferences: ['mail_list_density', 'default_sender_account_id'],
+	pgp_key: ['key_id', 'user_id', 'kind', 'fingerprint', 'emails', 'public_key', 'private_key', 'created_at'],
 	auth_session: ['session_id', 'user_id', 'token_hash', 'device_id', 'expires_at', 'revoked_at'],
 	user_security_settings: ['user_id', 'login_alert_email', 'login_alert_telegram', 'telegram_chat_id'],
 	outbound_send: [
@@ -61,6 +64,8 @@ export const REQUIRED_INDEXES = Object.freeze([
 	'idx_outbound_send_attachment_key', 'idx_storage_cleanup_due',
 	'idx_email_send_operation', 'idx_attachment_send_operation',
 	'idx_resend_recipient_delivery_email',
+	// v3.25 — per-user key lookups.
+	'idx_pgp_key_user_kind',
 ]);
 
 /**

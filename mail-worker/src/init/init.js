@@ -47,6 +47,7 @@ const dbInit = {
 		await this.v3_22DB(c);
 		await this.v3_23DB(c);
 		await this.v3_24DB(c);
+		await this.v3_25DB(c);
 		await settingService.refresh(c);
 		return c.text('success');
 	},
@@ -69,6 +70,32 @@ const dbInit = {
 		await c.env.db.prepare(
 			'ALTER TABLE user_preferences ADD COLUMN default_sender_account_id INTEGER REFERENCES account(account_id) ON DELETE SET NULL'
 		).run();
+	},
+
+	/**
+	 * v3.25 — OpenPGP key store (`pgp_key`).
+	 *
+	 * Equivalent to migrations/v3_25_pgp_keys.sql, which is the file the
+	 * deployment workflow applies to an existing database; a fresh database gets
+	 * the same table from here. Own keys are stored passphrase-protected, as a
+	 * backup only (see pgp-key-service.js).
+	 */
+	async v3_25DB(c) {
+		await c.env.db.batch([
+			c.env.db.prepare(`CREATE TABLE IF NOT EXISTS pgp_key (
+				key_id INTEGER PRIMARY KEY AUTOINCREMENT,
+				user_id INTEGER NOT NULL REFERENCES user(user_id) ON DELETE CASCADE,
+				kind TEXT NOT NULL CHECK (kind IN ('own', 'contact')),
+				fingerprint TEXT NOT NULL,
+				emails TEXT NOT NULL DEFAULT '[]',
+				public_key TEXT NOT NULL,
+				private_key TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+				UNIQUE (user_id, fingerprint),
+				CHECK ((kind = 'own' AND private_key != '') OR (kind = 'contact' AND private_key = ''))
+			)`),
+			c.env.db.prepare('CREATE INDEX IF NOT EXISTS idx_pgp_key_user_kind ON pgp_key(user_id, kind)'),
+		]);
 	},
 
 	async v3_17DB(c) {

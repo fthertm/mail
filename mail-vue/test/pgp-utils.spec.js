@@ -1,0 +1,603 @@
+// @vitest-environment node
+// OpenPGP.js is loaded for real here. Under jsdom, `TextEncoder` and `Uint8Array`
+// come from different realms and the library throws while it initialises, so
+// this suite runs in plain Node (it needs no DOM).
+import { beforeAll, describe, expect, it } from 'vitest'
+import {
+  PGP_ERROR,
+  PGP_MAX_KEY_EMAILS,
+  PgpError,
+  SIGNATURE_STATUS,
+  changeKeyPassphrase,
+  checkEncryptionKey,
+  decryptMessage,
+  describePublicKey,
+  encryptBytes,
+  encryptText,
+  findPgpBlock,
+  formatFingerprint,
+  generateOwnKey,
+  importOwnKey,
+  importPublicKey,
+  isKeyEmail,
+  loadOpenPgp,
+  selectKeysForMessage,
+  shortKeyId,
+  signText,
+  unlockOwnKey,
+  verifyCleartext,
+  wipeUnlockedKey,
+  wrapLongLines,
+} from '@/utils/pgp.js'
+
+const PASS = 'correct horse battery'
+
+async function expectCode(promise, code) {
+  const error = await promise.then(
+    () => null,
+    (caught) => caught,
+  )
+  expect(error, `expected a PgpError with code ${code}`).toBeInstanceOf(PgpError)
+  expect(error.code).toBe(code)
+  return error
+}
+
+let openpgp
+let alice
+let bob
+let carol
+
+beforeAll(async () => {
+  openpgp = await loadOpenPgp()
+  alice = await generateOwnKey({ name: 'Alice Example', email: 'Alice@Example.com', passphrase: PASS })
+  bob = await generateOwnKey({ name: 'Bob', email: 'bob@example.org', passphrase: PASS })
+  carol = await generateOwnKey({ email: 'carol@example.net', passphrase: PASS })
+}, 60_000)
+
+// A key made directly with OpenPGP.js, for shapes `generateOwnKey` never produces.
+async function rawKey(options = {}) {
+  return openpgp.generateKey({
+    userIDs: [{ email: 'raw@example.com' }],
+    type: 'ecc',
+    curve: 'curve25519Legacy',
+    format: 'object',
+    ...options,
+  })
+}
+
+describe('small helpers', () => {
+  it('accepts only addresses the Worker would accept', () => {
+    expect(isKeyEmail('alice@example.com')).toBe(true)
+    expect(isKeyEmail('a.b+tag@mail.example.co.uk')).toBe(true)
+    for (const bad of ['', 'alice', 'alice@', '@example.com', 'a@b', 'a@@b.com', 'a b@example.com', 'a@exa mple.com', ' a@example.com', 'a@.example.com', 'a@example.com.', '<a@example.com>', `${'x'.repeat(65)}@example.com`]) {
+      expect(isKeyEmail(bad), bad).toBe(false)
+    }
+  })
+
+  it('formats fingerprints and key IDs', () => {
+    expect(formatFingerprint('abcd1234abcd1234')).toBe('ABCD 1234 ABCD 1234')
+    expect(formatFingerprint('ABCD 1234')).toBe('ABCD 1234')
+    expect(shortKeyId('0123456789abcdef0123456789abcdef01234567')).toBe('89ABCDEF01234567')
+  })
+})
+
+describe('wrapLongLines', () => {
+  it('leaves normal text alone', () => {
+    const text = 'one\ntwo   \n\n  three'
+    expect(wrapLongLines(text)).toBe(text)
+  })
+
+  it('breaks an oversized line at a space and loses no words', () => {
+    const line = Array.from({ length: 400 }, (_, i) => `word${i}`).join(' ')
+    const wrapped = wrapLongLines(line)
+    const encoder = new TextEncoder()
+    for (const part of wrapped.split('\n')) expect(encoder.encode(part).length).toBeLessThanOrEqual(900)
+    expect(wrapped.split('\n').length).toBeGreaterThan(1)
+    expect(wrapped.split(/\s+/).join(' ')).toBe(line)
+  })
+
+  it('hard-breaks a line without spaces and counts octets, not characters', () => {
+    const word = '€'.repeat(1000) // 3 octets each
+    const wrapped = wrapLongLines(word)
+    const encoder = new TextEncoder()
+    for (const part of wrapped.split('\n')) expect(encoder.encode(part).length).toBeLessThanOrEqual(900)
+    expect(wrapped.replaceAll('\n', '')).toBe(word)
+  })
+})
+
+describe('findPgpBlock', () => {
+  const MESSAGE = ['-----BEGIN PGP MESSAGE-----', '', 'wcBMA0abc', '=abcd', '-----END PGP MESSAGE-----'].join('\n')
+  const SIGNED = [
+    '-----BEGIN PGP SIGNED MESSAGE-----',
+    'Hash: SHA512',
+    '',
+    '  indented line   ',
+    '- -----BEGIN PGP MESSAGE-----',
+    '-----BEGIN PGP SIGNATURE-----',
+    '',
+    'wrsEAR',
+    '-----END PGP SIGNATURE-----',
+  ].join('\n')
+
+  it('returns null when there is nothing to find', () => {
+    expect(findPgpBlock('')).toBeNull()
+    expect(findPgpBlock(null)).toBeNull()
+    expect(findPgpBlock('just a normal mail')).toBeNull()
+  })
+
+  it('finds an encrypted block and the text around it', () => {
+    const found = findPgpBlock(`Hello\n\n${MESSAGE}\n\n-- \nfooter`)
+    expect(found.kind).toBe('message')
+    expect(found.armored).toBe(MESSAGE)
+    expect(found.before).toBe('Hello')
+    expect(found.after).toBe('-- \nfooter')
+  })
+
+  it('accepts CRLF, trailing blanks and indentation from HTML-to-text conversion', () => {
+    const noisy = MESSAGE.split('\n').map((line) => `   ${line}  `).join('\r\n')
+    // The BEGIN line itself must start the line; indentation inside is tolerated.
+    expect(findPgpBlock(noisy)).toBeNull()
+    const lines = MESSAGE.split('\n')
+    lines[0] += '   '
+    lines[2] = `   ${lines[2]}   `
+    const found = findPgpBlock(lines.join('\r\n'))
+    expect(found.armored).toBe(MESSAGE)
+  })
+
+  it('ignores quoted copies', () => {
+    const quoted = MESSAGE.split('\n').map((line) => `> ${line}`).join('\n')
+    expect(findPgpBlock(`On Monday you wrote:\n${quoted}`)).toBeNull()
+  })
+
+  it('does not treat an unterminated block as a block, but keeps scanning', () => {
+    const broken = '-----BEGIN PGP MESSAGE-----\n\nwcBMA0abc\n'
+    expect(findPgpBlock(broken)).toBeNull()
+    expect(findPgpBlock(`${broken}\n${MESSAGE}`).armored).toBe(MESSAGE)
+  })
+
+  it('keeps the leading whitespace of signed text and ignores its escaped markers', () => {
+    const found = findPgpBlock(`intro\n${SIGNED}\nbye`)
+    expect(found.kind).toBe('signed')
+    expect(found.armored).toContain('\n  indented line\n')
+    expect(found.armored).toContain('\n- -----BEGIN PGP MESSAGE-----\n')
+    expect(found.armored.endsWith('-----END PGP SIGNATURE-----')).toBe(true)
+    expect(found.before).toBe('intro')
+    expect(found.after).toBe('bye')
+  })
+})
+
+describe('generateOwnKey', () => {
+  it('builds an upload payload whose private key is protected', async () => {
+    const { payload, info, unlocked, revocationCertificate } = alice
+    expect(payload.kind).toBe('own')
+    expect(payload.fingerprint).toMatch(/^[0-9A-F]{40}$/)
+    expect(payload.emails).toEqual(['alice@example.com'])
+    expect(payload.publicKey.startsWith('-----BEGIN PGP PUBLIC KEY BLOCK-----')).toBe(true)
+    expect(payload.privateKey.startsWith('-----BEGIN PGP PRIVATE KEY BLOCK-----')).toBe(true)
+    expect(payload.publicKey).not.toContain('PRIVATE')
+    expect(revocationCertificate).toContain('BEGIN PGP PUBLIC KEY BLOCK')
+
+    // The armor sent to the server is encrypted; the key object we keep is not.
+    const stored = await openpgp.readPrivateKey({ armoredKey: payload.privateKey })
+    expect(stored.isDecrypted()).toBe(false)
+    expect(unlocked.isDecrypted()).toBe(true)
+    expect(info.algorithm).toBe('Ed25519')
+    expect(info.canEncrypt).toBe(true)
+    expect(info.canSign).toBe(true)
+    expect(info.expired).toBe(false)
+    expect(info.revoked).toBe(false)
+  })
+
+  it('makes a classic (v4) key that other clients understand', async () => {
+    const key = await openpgp.readKey({ armoredKey: alice.payload.publicKey })
+    expect(key.keyPacket.version).toBe(4)
+    expect(key.getAlgorithmInfo().algorithm).toBe('eddsaLegacy')
+    expect(key.subkeys.map((subkey) => subkey.getAlgorithmInfo().algorithm)).toEqual(['ecdh'])
+  })
+
+  it('protects the stored key with the strongest iterated S2K', async () => {
+    const stored = await openpgp.readPrivateKey({ armoredKey: alice.payload.privateKey })
+    for (const packet of [stored.keyPacket, ...stored.subkeys.map((subkey) => subkey.keyPacket)]) {
+      expect(packet.s2k.type).toBe('iterated')
+      expect(packet.s2k.c).toBe(255)
+    }
+  })
+
+  it('can generate an RSA key', async () => {
+    const rsa = await generateOwnKey({ email: 'rsa@example.com', passphrase: PASS, algorithm: 'rsa' })
+    expect(rsa.info.algorithm).toBe('RSA 4096')
+  }, 60_000)
+
+  it('keeps characters that would change the user ID out of the display name', async () => {
+    const eve = await generateOwnKey({ name: 'Eve <script> "x"', email: 'eve@example.com', passphrase: PASS })
+    expect(eve.info.userIds).toEqual(['Eve script x <eve@example.com>'])
+    expect(eve.info.emails).toEqual(['eve@example.com'])
+  })
+
+  it('validates the address and the passphrase', async () => {
+    await expectCode(generateOwnKey({ email: 'not-an-address', passphrase: PASS }), PGP_ERROR.EMAIL_INVALID)
+    await expectCode(generateOwnKey({ email: 'a@example.com', passphrase: 'short' }), PGP_ERROR.PASSPHRASE_SHORT)
+    await expectCode(generateOwnKey({ email: 'a@example.com' }), PGP_ERROR.PASSPHRASE_SHORT)
+  })
+})
+
+describe('unlockOwnKey and changeKeyPassphrase', () => {
+  it('unlocks with the right passphrase', async () => {
+    const key = await unlockOwnKey({ privateKey: alice.payload.privateKey, passphrase: PASS })
+    expect(key.isDecrypted()).toBe(true)
+    expect(key.getFingerprint().toUpperCase()).toBe(alice.payload.fingerprint)
+  })
+
+  it('tells a wrong passphrase from a missing one', async () => {
+    await expectCode(unlockOwnKey({ privateKey: alice.payload.privateKey, passphrase: 'wrong passphrase' }), PGP_ERROR.PASSPHRASE_WRONG)
+    await expectCode(unlockOwnKey({ privateKey: alice.payload.privateKey, passphrase: '' }), PGP_ERROR.PASSPHRASE_REQUIRED)
+  })
+
+  it('refuses what is not a private key', async () => {
+    await expectCode(unlockOwnKey({ privateKey: alice.payload.publicKey, passphrase: PASS }), PGP_ERROR.KEY_NOT_PRIVATE)
+    await expectCode(unlockOwnKey({ privateKey: 'nonsense', passphrase: PASS }), PGP_ERROR.KEY_PARSE)
+  })
+
+  it('re-protects the key under a new passphrase', async () => {
+    const next = 'a brand new passphrase'
+    const changed = await changeKeyPassphrase({ privateKey: alice.payload.privateKey, currentPassphrase: PASS, newPassphrase: next })
+    expect(changed.unlocked.isDecrypted()).toBe(true)
+    const reopened = await unlockOwnKey({ privateKey: changed.privateKey, passphrase: next })
+    expect(reopened.getFingerprint()).toBe(alice.unlocked.getFingerprint())
+    await expectCode(unlockOwnKey({ privateKey: changed.privateKey, passphrase: PASS }), PGP_ERROR.PASSPHRASE_WRONG)
+  })
+
+  it('checks both passphrases when changing', async () => {
+    await expectCode(changeKeyPassphrase({ privateKey: alice.payload.privateKey, currentPassphrase: PASS, newPassphrase: 'short' }), PGP_ERROR.PASSPHRASE_SHORT)
+    await expectCode(changeKeyPassphrase({ privateKey: alice.payload.privateKey, currentPassphrase: 'wrong passphrase', newPassphrase: 'a brand new passphrase' }), PGP_ERROR.PASSPHRASE_WRONG)
+  })
+
+  it('wipes an unlocked key', async () => {
+    const key = await unlockOwnKey({ privateKey: alice.payload.privateKey, passphrase: PASS })
+    wipeUnlockedKey(key)
+    expect(key.isDecrypted()).toBe(false)
+    // Wiping must not reach the key another part of the app still holds.
+    expect(alice.unlocked.isDecrypted()).toBe(true)
+    expect(() => wipeUnlockedKey(null)).not.toThrow()
+  })
+})
+
+describe('importOwnKey', () => {
+  it('re-protects a key exported with a weak passphrase under a good one', async () => {
+    const { privateKey } = await rawKey({ passphrase: 'weak' })
+    const armored = privateKey.armor()
+
+    await expectCode(importOwnKey({ armoredKey: armored, currentPassphrase: 'weak' }), PGP_ERROR.PASSPHRASE_SHORT)
+    await expectCode(importOwnKey({ armoredKey: armored, currentPassphrase: 'nope', passphrase: PASS }), PGP_ERROR.PASSPHRASE_WRONG)
+    await expectCode(importOwnKey({ armoredKey: armored, passphrase: PASS }), PGP_ERROR.PASSPHRASE_REQUIRED)
+
+    const imported = await importOwnKey({ armoredKey: armored, currentPassphrase: 'weak', passphrase: PASS })
+    expect(imported.payload.kind).toBe('own')
+    expect(imported.payload.emails).toEqual(['raw@example.com'])
+    expect(imported.unlocked.isDecrypted()).toBe(true)
+    await unlockOwnKey({ privateKey: imported.payload.privateKey, passphrase: PASS })
+    await expectCode(unlockOwnKey({ privateKey: imported.payload.privateKey, passphrase: 'weak' }), PGP_ERROR.PASSPHRASE_WRONG)
+  })
+
+  it('keeps a good passphrase the key already had', async () => {
+    const { privateKey } = await rawKey({ passphrase: PASS })
+    const imported = await importOwnKey({ armoredKey: privateKey.armor(), currentPassphrase: PASS })
+    await unlockOwnKey({ privateKey: imported.payload.privateKey, passphrase: PASS })
+  })
+
+  it('never lets a key without a passphrase reach the server unprotected', async () => {
+    const { privateKey } = await rawKey()
+    const armored = privateKey.armor()
+    expect(privateKey.isDecrypted()).toBe(true)
+
+    await expectCode(importOwnKey({ armoredKey: armored }), PGP_ERROR.PASSPHRASE_SHORT)
+    const imported = await importOwnKey({ armoredKey: armored, passphrase: PASS })
+    const stored = await openpgp.readPrivateKey({ armoredKey: imported.payload.privateKey })
+    expect(stored.isDecrypted()).toBe(false)
+  })
+
+  it('refuses a public key, garbage and several keys', async () => {
+    await expectCode(importOwnKey({ armoredKey: alice.payload.publicKey, passphrase: PASS }), PGP_ERROR.KEY_NOT_PRIVATE)
+    await expectCode(importOwnKey({ armoredKey: 'nonsense', passphrase: PASS }), PGP_ERROR.KEY_PARSE)
+    const two = `${(await rawKey()).privateKey.armor()}\n${(await rawKey()).privateKey.armor()}`
+    await expectCode(importOwnKey({ armoredKey: two, passphrase: PASS }), PGP_ERROR.KEY_MULTIPLE)
+  })
+
+  it('explains that Argon2-protected keys are not supported here', async () => {
+    const { privateKey } = await rawKey({
+      passphrase: 'argon-passphrase',
+      config: { s2kType: openpgp.enums.s2k.argon2, aeadProtect: true },
+    })
+    const stored = await openpgp.readPrivateKey({ armoredKey: privateKey.armor() })
+    expect(stored.keyPacket.s2k.type).toBe('argon2')
+    await expectCode(importOwnKey({ armoredKey: privateKey.armor(), currentPassphrase: 'argon-passphrase', passphrase: PASS }), PGP_ERROR.KEY_PROTECTION_UNSUPPORTED)
+    await expectCode(unlockOwnKey({ privateKey: privateKey.armor(), passphrase: 'argon-passphrase' }), PGP_ERROR.KEY_PROTECTION_UNSUPPORTED)
+  })
+
+  it('needs an email address to look the key up by', async () => {
+    const { privateKey } = await rawKey({ userIDs: [{ name: 'No Mail' }] })
+    await expectCode(importOwnKey({ armoredKey: privateKey.armor(), passphrase: PASS }), PGP_ERROR.KEY_NO_EMAIL)
+  })
+})
+
+describe('describePublicKey and importPublicKey', () => {
+  it('describes a public key', async () => {
+    const info = await describePublicKey(bob.payload.publicKey)
+    expect(info.fingerprint).toBe(bob.payload.fingerprint)
+    expect(info.keyId).toBe(bob.payload.fingerprint.slice(-16))
+    expect(info.emails).toEqual(['bob@example.org'])
+    expect(info.userIds).toEqual(['Bob <bob@example.org>'])
+    expect(info.expiresAt).toBeNull()
+    expect(info.canEncrypt).toBe(true)
+    expect(info.publicKey).toContain('BEGIN PGP PUBLIC KEY BLOCK')
+  })
+
+  it('finds the key in a larger paste', async () => {
+    const info = await describePublicKey(`Here is my key:\r\n\r\n${bob.payload.publicKey}\r\n\r\nCheers`)
+    expect(info.fingerprint).toBe(bob.payload.fingerprint)
+  })
+
+  it('refuses a private key, garbage, oversized input and several keys', async () => {
+    await expectCode(describePublicKey(bob.payload.privateKey), PGP_ERROR.KEY_NOT_PUBLIC)
+    await expectCode(describePublicKey(''), PGP_ERROR.KEY_PARSE)
+    await expectCode(describePublicKey('-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nAAAA\n-----END PGP PUBLIC KEY BLOCK-----'), PGP_ERROR.KEY_PARSE)
+    await expectCode(describePublicKey('x'.repeat(1024 * 1024 + 1)), PGP_ERROR.KEY_PARSE)
+    await expectCode(describePublicKey(`${bob.payload.publicKey}\n${carol.payload.publicKey}`), PGP_ERROR.KEY_MULTIPLE)
+  })
+
+  it('refuses one block that holds several keys', async () => {
+    const [a, b] = [(await rawKey()).publicKey, (await rawKey()).publicKey]
+    const merged = await openpgp.armor(openpgp.enums.armor.publicKey, new Uint8Array([...a.write(), ...b.write()]))
+    await expectCode(describePublicKey(merged), PGP_ERROR.KEY_MULTIPLE)
+  })
+
+  it('drops third-party certifications to keep the key small', async () => {
+    const certified = await bob.unlocked.toPublic().signAllUsers([alice.unlocked])
+    const before = await openpgp.readKey({ armoredKey: certified.armor() })
+    expect(before.users[0].otherCertifications).toHaveLength(1)
+
+    const info = await describePublicKey(certified.armor())
+    const after = await openpgp.readKey({ armoredKey: info.publicKey })
+    expect(after.users[0].otherCertifications).toHaveLength(0)
+    expect(info.publicKey.length).toBeLessThan(certified.armor().length)
+    expect(after.getFingerprint()).toBe(before.getFingerprint())
+    // The result is still a working key.
+    expect(await checkEncryptionKey(info.publicKey)).toMatchObject({ usable: true })
+  })
+
+  it('only records addresses and identities that are validly self-certified, and caps them', async () => {
+    const many = await rawKey({
+      userIDs: Array.from({ length: PGP_MAX_KEY_EMAILS + 5 }, (_, i) => ({ name: `Name ${i}`, email: `User${i}@Example.com` })),
+    })
+    const info = await describePublicKey(many.publicKey.armor())
+    expect(info.emails).toHaveLength(PGP_MAX_KEY_EMAILS)
+    expect(info.emails[0]).toBe('user0@example.com')
+    expect(info.userIds).toHaveLength(PGP_MAX_KEY_EMAILS)
+
+    // A user ID whose self-certification was removed carries no identity.
+    const stripped = await openpgp.readKey({ armoredKey: many.publicKey.armor() })
+    stripped.users[0].selfCertifications = []
+    const reread = await describePublicKey(stripped.armor())
+    expect(reread.emails).not.toContain('user0@example.com')
+    expect(reread.emails).toContain('user1@example.com')
+  })
+
+  it('reports an expired key but still lets it be imported', async () => {
+    const old = await rawKey({ date: new Date(Date.now() - 20 * 86_400_000), keyExpirationTime: 86_400 })
+    const info = await importPublicKey(old.publicKey.armor())
+    expect(info.expired).toBe(true)
+    expect(info.canEncrypt).toBe(false)
+    expect(info.expiresAt).not.toBeNull()
+  })
+
+  it('refuses a revoked key and a key with no address', async () => {
+    const { publicKey } = await openpgp.revokeKey({ key: (await rawKey()).privateKey, format: 'object' })
+    expect((await describePublicKey(publicKey.armor())).revoked).toBe(true)
+    await expectCode(importPublicKey(publicKey.armor()), PGP_ERROR.KEY_REVOKED)
+
+    const nameless = await rawKey({ userIDs: [{ name: 'No Mail' }] })
+    await expectCode(importPublicKey(nameless.publicKey.armor()), PGP_ERROR.KEY_NO_EMAIL)
+  })
+})
+
+describe('checkEncryptionKey', () => {
+  it('says why a key can not be used', async () => {
+    expect(await checkEncryptionKey(bob.payload.publicKey)).toMatchObject({ usable: true })
+
+    const old = await rawKey({ date: new Date(Date.now() - 20 * 86_400_000), keyExpirationTime: 86_400 })
+    expect(await checkEncryptionKey(old.publicKey.armor())).toMatchObject({ usable: false, reason: PGP_ERROR.KEY_EXPIRED })
+
+    const { publicKey } = await openpgp.revokeKey({ key: (await rawKey()).privateKey, format: 'object' })
+    expect(await checkEncryptionKey(publicKey.armor())).toMatchObject({ usable: false, reason: PGP_ERROR.KEY_REVOKED })
+
+    expect(await checkEncryptionKey('garbage')).toEqual({ usable: false, reason: PGP_ERROR.KEY_PARSE })
+    expect(await checkEncryptionKey(bob.payload.privateKey)).toEqual({ usable: false, reason: PGP_ERROR.KEY_NOT_PUBLIC })
+  })
+})
+
+describe('encrypting and decrypting', () => {
+  const TEXT = 'Merhaba Bob\nsatır 2 — ünïcode ✓   \n\n  indented\nSon.'
+
+  async function encryptedFromAliceToBob(text = TEXT, extra = {}) {
+    return encryptText({
+      text,
+      publicKeys: [bob.payload.publicKey, alice.unlocked],
+      signingKey: alice.unlocked,
+      ...extra,
+    })
+  }
+
+  it('round-trips an encrypted and signed message', async () => {
+    const armored = await encryptedFromAliceToBob()
+    expect(armored.startsWith('-----BEGIN PGP MESSAGE-----')).toBe(true)
+    expect(armored).not.toContain('Merhaba')
+
+    const received = await decryptMessage({ armored, privateKeys: [bob.unlocked], verificationKeys: [alice.payload.publicKey] })
+    expect(received.data).toBe(TEXT)
+    expect(received.signature).toMatchObject({ status: SIGNATURE_STATUS.VALID, fingerprint: alice.payload.fingerprint })
+
+    // The sender can read the copy that lands in Sent.
+    const sent = await decryptMessage({ armored, privateKeys: [alice.unlocked], verificationKeys: [alice.payload.publicKey] })
+    expect(sent.data).toBe(TEXT)
+    expect(sent.signature.status).toBe(SIGNATURE_STATUS.VALID)
+  })
+
+  it('reports no signature for an unsigned message', async () => {
+    const armored = await encryptText({ text: 'plain secret', publicKeys: [bob.payload.publicKey] })
+    const received = await decryptMessage({ armored, privateKeys: [bob.unlocked], verificationKeys: [alice.payload.publicKey] })
+    expect(received.data).toBe('plain secret')
+    expect(received.signature).toEqual({ status: SIGNATURE_STATUS.NONE })
+  })
+
+  it('calls a signature from a key the reader does not have "unknown", never "valid"', async () => {
+    const armored = await encryptedFromAliceToBob()
+    for (const verificationKeys of [[], [carol.payload.publicKey], ['not a key at all']]) {
+      const received = await decryptMessage({ armored, privateKeys: [bob.unlocked], verificationKeys })
+      expect(received.signature.status).toBe(SIGNATURE_STATUS.UNKNOWN)
+      expect(received.signature.keyId).toBe(alice.payload.fingerprint.slice(-16).toLowerCase())
+    }
+  })
+
+  it('refuses a message that is not for the reader', async () => {
+    const armored = await encryptedFromAliceToBob()
+    await expectCode(decryptMessage({ armored, privateKeys: [carol.unlocked] }), PGP_ERROR.NOT_FOR_YOU)
+  })
+
+  it('needs an unlocked key', async () => {
+    const armored = await encryptedFromAliceToBob()
+    const locked = await openpgp.readPrivateKey({ armoredKey: bob.payload.privateKey })
+    await expectCode(decryptMessage({ armored, privateKeys: [locked] }), PGP_ERROR.KEY_LOCKED)
+    await expectCode(decryptMessage({ armored, privateKeys: [] }), PGP_ERROR.KEY_LOCKED)
+    await expectCode(encryptedFromAliceToBob(TEXT, { signingKey: locked }), PGP_ERROR.KEY_LOCKED)
+  })
+
+  it('reports damage and unreadable input', async () => {
+    const armored = await encryptedFromAliceToBob()
+    const lines = armored.split('\n')
+    const middle = Math.floor(lines.length / 2)
+    lines[middle] = `${lines[middle].slice(0, 5)}${lines[middle][5] === 'A' ? 'B' : 'A'}${lines[middle].slice(6)}`
+    const error = await decryptMessage({ armored: lines.join('\n'), privateKeys: [bob.unlocked] }).then(() => null, (caught) => caught)
+    expect(error).toBeInstanceOf(PgpError)
+    expect([PGP_ERROR.MESSAGE_DAMAGED, PGP_ERROR.MESSAGE_PARSE, PGP_ERROR.DECRYPT_FAILED]).toContain(error.code)
+
+    await expectCode(decryptMessage({ armored: armored.slice(0, armored.length - 80), privateKeys: [bob.unlocked] }), PGP_ERROR.MESSAGE_PARSE)
+    await expectCode(decryptMessage({ armored: 'not a message', privateKeys: [bob.unlocked] }), PGP_ERROR.MESSAGE_PARSE)
+  })
+
+  it('encrypts to every recipient exactly once', async () => {
+    const armored = await encryptText({
+      text: 'to all',
+      publicKeys: [bob.payload.publicKey, carol.payload.publicKey, bob.payload.publicKey, bob.unlocked],
+    })
+    const message = await openpgp.readMessage({ armoredMessage: armored })
+    expect(message.getEncryptionKeyIDs()).toHaveLength(2)
+    for (const key of [bob.unlocked, carol.unlocked]) {
+      expect((await decryptMessage({ armored, privateKeys: [key] })).data).toBe('to all')
+    }
+  })
+
+  it('hides the recipients of a Bcc message with a wildcard', async () => {
+    const armored = await encryptText({ text: 'blind', publicKeys: [bob.payload.publicKey, carol.payload.publicKey], wildcard: true })
+    const message = await openpgp.readMessage({ armoredMessage: armored })
+    expect(message.getEncryptionKeyIDs().map((id) => id.toHex())).toEqual(['0000000000000000', '0000000000000000'])
+    for (const key of [bob.unlocked, carol.unlocked]) {
+      expect((await decryptMessage({ armored, privateKeys: [key] })).data).toBe('blind')
+    }
+  })
+
+  it('refuses to encrypt for only some of the recipients', async () => {
+    const old = await rawKey({ date: new Date(Date.now() - 20 * 86_400_000), keyExpirationTime: 86_400 })
+    const error = await expectCode(
+      encryptText({ text: 'x', publicKeys: [bob.payload.publicKey, old.publicKey.armor()] }),
+      PGP_ERROR.RECIPIENT_KEY_UNUSABLE,
+    )
+    expect(error.detail).toMatchObject({ emails: ['raw@example.com'], reason: PGP_ERROR.KEY_EXPIRED })
+
+    await expectCode(encryptText({ text: 'x', publicKeys: [] }), PGP_ERROR.NO_RECIPIENT_KEY)
+    await expectCode(encryptText({ text: 'x', publicKeys: ['garbage'] }), PGP_ERROR.KEY_PARSE)
+    await expectCode(encryptText({ text: 'x', publicKeys: [bob.payload.privateKey] }), PGP_ERROR.KEY_NOT_PUBLIC)
+  })
+
+  it('refuses a signing key that can no longer sign', async () => {
+    const old = await rawKey({ date: new Date(Date.now() - 20 * 86_400_000), keyExpirationTime: 86_400 })
+    expect(old.privateKey.isDecrypted()).toBe(true)
+    await expectCode(encryptText({ text: 'x', publicKeys: [bob.payload.publicKey], signingKey: old.privateKey }), PGP_ERROR.KEY_NO_SIGNING)
+    await expectCode(signText({ text: 'x', signingKey: old.privateKey }), PGP_ERROR.KEY_NO_SIGNING)
+  })
+
+  it('finds which of the reader\'s keys a message is addressed to', async () => {
+    const candidates = [alice, bob, carol].map((key, id) => ({ id, publicKey: key.payload.publicKey }))
+    const direct = await encryptText({ text: 'x', publicKeys: [bob.payload.publicKey, alice.payload.publicKey] })
+    expect(await selectKeysForMessage(direct, candidates)).toEqual([0, 1])
+
+    const blind = await encryptText({ text: 'x', publicKeys: [bob.payload.publicKey], wildcard: true })
+    expect(await selectKeysForMessage(blind, candidates)).toEqual([0, 1, 2])
+
+    await expectCode(selectKeysForMessage('nonsense', candidates), PGP_ERROR.MESSAGE_PARSE)
+    expect(await selectKeysForMessage(direct, [{ id: 'broken', publicKey: 'garbage' }])).toEqual([])
+  })
+
+  it('encrypts an attachment to a binary .pgp file and keeps its name', async () => {
+    const data = new Uint8Array(70_000).map((_, index) => index % 251)
+    const encrypted = await encryptBytes({
+      data,
+      filename: 'report.pdf',
+      publicKeys: [bob.payload.publicKey, alice.unlocked],
+      signingKey: alice.unlocked,
+    })
+    expect(encrypted).toBeInstanceOf(Uint8Array)
+    // Binary, not armored.
+    expect(new TextDecoder().decode(encrypted.slice(0, 10))).not.toContain('-----BEGIN')
+
+    const received = await decryptMessage({ armored: encrypted, privateKeys: [bob.unlocked], verificationKeys: [alice.payload.publicKey], binary: true })
+    expect(received.filename).toBe('report.pdf')
+    expect(Buffer.from(received.data).equals(Buffer.from(data))).toBe(true)
+    expect(received.signature.status).toBe(SIGNATURE_STATUS.VALID)
+  })
+})
+
+describe('signing and verifying', () => {
+  const TEXT = 'Hello\n- dash line\nFrom me   \n  indented\nend'
+
+  it('clear-signs a text and verifies it', async () => {
+    const armored = await signText({ text: TEXT, signingKey: alice.unlocked })
+    expect(armored.startsWith('-----BEGIN PGP SIGNED MESSAGE-----')).toBe(true)
+    expect(armored).toContain('- - dash line')
+
+    const verified = await verifyCleartext({ armored, verificationKeys: [alice.payload.publicKey] })
+    // Dash-escaping is undone and trailing blanks are canonicalized away.
+    expect(verified.text).toBe('Hello\n- dash line\nFrom me\n  indented\nend')
+    expect(verified.signature).toMatchObject({ status: SIGNATURE_STATUS.VALID, fingerprint: alice.payload.fingerprint })
+  })
+
+  it('flags a tampered text as invalid, not unknown', async () => {
+    const armored = await signText({ text: TEXT, signingKey: alice.unlocked })
+    const tampered = armored.replace('Hello', 'HELLO')
+    const verified = await verifyCleartext({ armored: tampered, verificationKeys: [alice.payload.publicKey] })
+    expect(verified.text.startsWith('HELLO')).toBe(true)
+    expect(verified.signature.status).toBe(SIGNATURE_STATUS.INVALID)
+  })
+
+  it('calls a signature by a key the reader does not have "unknown"', async () => {
+    const armored = await signText({ text: TEXT, signingKey: alice.unlocked })
+    for (const verificationKeys of [[], [carol.payload.publicKey]]) {
+      expect((await verifyCleartext({ armored, verificationKeys })).signature.status).toBe(SIGNATURE_STATUS.UNKNOWN)
+    }
+  })
+
+  it('needs an unlocked key and a readable block', async () => {
+    const locked = await openpgp.readPrivateKey({ armoredKey: alice.payload.privateKey })
+    await expectCode(signText({ text: TEXT, signingKey: locked }), PGP_ERROR.KEY_LOCKED)
+    await expectCode(signText({ text: TEXT, signingKey: null }), PGP_ERROR.KEY_LOCKED)
+    await expectCode(verifyCleartext({ armored: 'nonsense', verificationKeys: [] }), PGP_ERROR.MESSAGE_PARSE)
+  })
+
+  it('wraps an oversized line before signing so the signature survives transport', async () => {
+    const paragraph = Array.from({ length: 600 }, (_, i) => `word${i}`).join(' ')
+    const armored = await signText({ text: paragraph, signingKey: alice.unlocked })
+    const verified = await verifyCleartext({ armored, verificationKeys: [alice.payload.publicKey] })
+    expect(verified.signature.status).toBe(SIGNATURE_STATUS.VALID)
+    expect(verified.text).toBe(wrapLongLines(paragraph))
+    expect(Math.max(...verified.text.split('\n').map((line) => line.length))).toBeLessThanOrEqual(900)
+  })
+})

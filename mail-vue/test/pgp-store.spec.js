@@ -1,0 +1,492 @@
+// @vitest-environment node
+// Runs in Node for the same reason as pgp-utils.spec.js: OpenPGP.js is loaded for real.
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { usePgpStore } from '@/store/pgp.js'
+import { PGP_ERROR, PgpError, SIGNATURE_STATUS, encryptText, generateOwnKey, loadOpenPgp, signText } from '@/utils/pgp.js'
+import { resetUserScopedCaches } from '@/utils/user-scoped-cache.js'
+
+// An in-memory stand-in for the Worker's /pgp routes, with the same contract:
+// own rows carry the private key, lookups match on the recorded addresses, the
+// role of a fingerprint never changes and the own-key limit answers 409.
+const server = vi.hoisted(() => ({
+  rows: [],
+  nextId: 1,
+  failAdd: false,
+  calls: { list: 0, own: 0, lookup: [], add: 0, delete: 0 },
+}))
+
+vi.mock('@/request/pgp.js', () => {
+  const meta = (row) => ({
+    keyId: row.keyId,
+    kind: row.kind,
+    fingerprint: row.fingerprint,
+    emails: row.emails,
+    hasPrivate: row.kind === 'own',
+    createTime: row.createTime,
+  })
+  return {
+    listPgpKeys: async () => {
+      server.calls.list += 1
+      return server.rows.map(meta)
+    },
+    listOwnPgpKeys: async () => {
+      server.calls.own += 1
+      return server.rows.filter((row) => row.kind === 'own').map((row) => ({ ...meta(row), publicKey: row.publicKey, privateKey: row.privateKey }))
+    },
+    lookupPgpKeys: async (emails) => {
+      server.calls.lookup.push(emails)
+      return server.rows.filter((row) => row.emails.some((email) => emails.includes(email))).map((row) => ({ ...meta(row), publicKey: row.publicKey }))
+    },
+    exportPgpKey: async (keyId) => {
+      const row = server.rows.find((candidate) => candidate.keyId === keyId)
+      if (!row) throw { code: 404, message: 'Key not found' }
+      return { ...meta(row), publicKey: row.publicKey }
+    },
+    addPgpKey: async (payload) => {
+      server.calls.add += 1
+      if (server.failAdd) throw { code: 500, message: 'boom' }
+      const existing = server.rows.find((row) => row.fingerprint === payload.fingerprint)
+      if (existing && existing.kind !== payload.kind) throw { code: 409, message: 'role' }
+      if (existing) {
+        Object.assign(existing, { emails: payload.emails, publicKey: payload.publicKey, privateKey: payload.privateKey || '' })
+        return meta(existing)
+      }
+      const row = {
+        keyId: server.nextId++,
+        kind: payload.kind,
+        fingerprint: payload.fingerprint,
+        emails: payload.emails,
+        publicKey: payload.publicKey,
+        privateKey: payload.privateKey || '',
+        createTime: `2026-01-01 00:00:${String(server.nextId).padStart(2, '0')}`,
+      }
+      server.rows.push(row)
+      return meta(row)
+    },
+    deletePgpKey: async (keyId) => {
+      server.calls.delete += 1
+      const index = server.rows.findIndex((row) => row.keyId === keyId)
+      if (index === -1) throw { code: 404, message: 'Key not found' }
+      server.rows.splice(index, 1)
+    },
+  }
+})
+
+const PASS = 'correct horse battery'
+let openpgp
+let store
+// A correspondent with a key of their own, made once.
+let carol
+
+beforeEach(async () => {
+  setActivePinia(createPinia())
+  store = usePgpStore()
+  Object.assign(server, { rows: [], nextId: 1, failAdd: false, calls: { list: 0, own: 0, lookup: [], add: 0, delete: 0 } })
+  openpgp ??= await loadOpenPgp()
+  carol ??= await generateOwnKey({ name: 'Carol', email: 'carol@example.net', passphrase: PASS })
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  store.reset()
+})
+
+async function expectCode(promise, code) {
+  const error = await promise.then(() => null, (caught) => caught)
+  expect(error, `expected a PgpError with code ${code}`).toBeInstanceOf(PgpError)
+  expect(error.code).toBe(code)
+  return error
+}
+
+async function createAlice() {
+  await store.createKey({ name: 'Alice', email: 'alice@example.com', passphrase: PASS })
+  return store.ownKeys[0]
+}
+
+describe('own keys', () => {
+  it('creates a key, backs it up on the server and leaves it unlocked', async () => {
+    const created = await store.createKey({ name: 'Alice', email: 'alice@example.com', passphrase: PASS })
+
+    expect(created.info.emails).toEqual(['alice@example.com'])
+    expect(created.revocationCertificate).toContain('BEGIN PGP PUBLIC KEY BLOCK')
+    expect(server.rows).toHaveLength(1)
+    expect(server.rows[0]).toMatchObject({ kind: 'own', emails: ['alice@example.com'] })
+    // The server only ever sees the protected key.
+    const stored = await openpgp.readPrivateKey({ armoredKey: server.rows[0].privateKey })
+    expect(stored.isDecrypted()).toBe(false)
+
+    expect(store.ownKeys).toHaveLength(1)
+    expect(store.isUnlocked(store.ownKeys[0].fingerprint)).toBe(true)
+  })
+
+  it('does not keep a key the server refused to back up', async () => {
+    server.failAdd = true
+    await expectCode(store.createKey({ email: 'alice@example.com', passphrase: PASS }), PGP_ERROR.SERVER_FAILED)
+    expect(store.unlocked).toEqual([])
+    expect(store.ownKeys).toEqual([])
+  })
+
+  it('maps the Worker\'s conflict answer to its own message', async () => {
+    await createAlice()
+    const duplicate = store.ownKeys[0]
+    server.rows[0].kind = 'contact' // the same fingerprint is already stored in another role
+    server.rows[0].privateKey = ''
+    await expectCode(store.changePassphrase(duplicate.fingerprint, PASS, 'another long passphrase'), PGP_ERROR.SERVER_CONFLICT)
+  })
+
+  it('locks and unlocks', async () => {
+    const { fingerprint } = await createAlice()
+    store.lock()
+    expect(store.unlocked).toEqual([])
+
+    await expectCode(store.unlock(fingerprint, 'wrong passphrase'), PGP_ERROR.PASSPHRASE_WRONG)
+    expect(store.isUnlocked(fingerprint)).toBe(false)
+
+    await store.unlock(fingerprint, PASS)
+    expect(store.isUnlocked(fingerprint)).toBe(true)
+    await expectCode(store.unlock('0'.repeat(40), PASS), PGP_ERROR.NO_OWN_KEY)
+  })
+
+  it('refuses a private key the server swapped for another one', async () => {
+    const { fingerprint } = await createAlice()
+    const other = await generateOwnKey({ email: 'mallory@example.com', passphrase: PASS })
+    server.rows[0].privateKey = other.payload.privateKey
+    await store.load(true)
+    store.lock()
+    await expectCode(store.unlock(fingerprint, PASS), PGP_ERROR.KEY_UNLOCK_FAILED)
+    expect(store.unlocked).toEqual([])
+  })
+
+  it('imports an existing key and re-protects it', async () => {
+    const raw = await openpgp.generateKey({ userIDs: [{ email: 'old@example.com' }], type: 'ecc', curve: 'curve25519Legacy', passphrase: 'weak', format: 'object' })
+    const info = await store.importKey({ armoredKey: raw.privateKey.armor(), currentPassphrase: 'weak', passphrase: PASS })
+    expect(info.emails).toEqual(['old@example.com'])
+    expect(store.ownKeys).toHaveLength(1)
+    store.lock()
+    await expectCode(store.unlock(store.ownKeys[0].fingerprint, 'weak'), PGP_ERROR.PASSPHRASE_WRONG)
+    await store.unlock(store.ownKeys[0].fingerprint, PASS)
+  })
+
+  it('changes the passphrase on the server and keeps the key unlocked', async () => {
+    const { fingerprint, privateKey: before } = await createAlice()
+    await store.changePassphrase(fingerprint, PASS, 'a brand new passphrase')
+    expect(server.rows[0].privateKey).not.toBe(before)
+    expect(store.isUnlocked(fingerprint)).toBe(true)
+
+    store.lock()
+    await expectCode(store.unlock(fingerprint, PASS), PGP_ERROR.PASSPHRASE_WRONG)
+    await store.unlock(fingerprint, 'a brand new passphrase')
+  })
+
+  it('removes a key and forgets it was unlocked', async () => {
+    const { keyId, fingerprint } = await createAlice()
+    await store.removeKey(keyId)
+    expect(server.rows).toEqual([])
+    expect(store.ownKeys).toEqual([])
+    expect(store.isUnlocked(fingerprint)).toBe(false)
+  })
+
+  it('finds own keys by address, newest first', async () => {
+    await createAlice()
+    await store.createKey({ email: 'alice@example.com', passphrase: PASS })
+    const found = store.ownKeysFor('Alice@Example.com')
+    expect(found).toHaveLength(2)
+    expect(found[0].keyId).toBeGreaterThan(found[1].keyId)
+    expect(store.ownKeysFor('nobody@example.com')).toEqual([])
+  })
+
+  it('drops an unlocked key that another device deleted', async () => {
+    const { fingerprint } = await createAlice()
+    server.rows.length = 0
+    await store.load(true)
+    expect(store.isUnlocked(fingerprint)).toBe(false)
+  })
+})
+
+describe('the passphrase prompt', () => {
+  it('asks once, resolves when a key is unlocked and rejects when cancelled', async () => {
+    const { fingerprint } = await createAlice()
+    store.lock()
+
+    const asked = store.ensureUnlocked({ fingerprints: [fingerprint] })
+    await vi.waitFor(() => expect(store.unlockRequest).toEqual({ fingerprints: [fingerprint] }))
+
+    await expectCode(store.submitUnlock(fingerprint, 'wrong passphrase'), PGP_ERROR.PASSPHRASE_WRONG)
+    expect(store.unlockRequest).not.toBeNull() // still open for another try
+
+    await store.submitUnlock(fingerprint, PASS)
+    expect(store.unlockRequest).toBeNull()
+    expect((await asked).map((entry) => entry.fingerprint)).toEqual([fingerprint])
+
+    store.lock()
+    const cancelled = store.ensureUnlocked({ fingerprints: [fingerprint] })
+    await vi.waitFor(() => expect(store.unlockRequest).not.toBeNull())
+    store.cancelUnlock()
+    await expectCode(cancelled, PGP_ERROR.CANCELLED)
+    expect(store.unlockRequest).toBeNull()
+  })
+
+  it('does not ask when a candidate is already unlocked', async () => {
+    const { fingerprint } = await createAlice()
+    const ready = await store.ensureUnlocked({ fingerprints: [fingerprint] })
+    expect(ready).toHaveLength(1)
+    expect(store.unlockRequest).toBeNull()
+  })
+
+  it('has nothing to unlock without an own key', async () => {
+    await expectCode(store.ensureUnlocked(), PGP_ERROR.NO_OWN_KEY)
+    await expectCode(store.ensureUnlocked({ fingerprints: ['0'.repeat(40)] }), PGP_ERROR.NO_OWN_KEY)
+  })
+
+  it('lets a newer prompt supersede an older one', async () => {
+    const { fingerprint } = await createAlice()
+    store.lock()
+    const first = store.ensureUnlocked({ fingerprints: [fingerprint] })
+    await vi.waitFor(() => expect(store.unlockRequest).not.toBeNull())
+    const second = store.ensureUnlocked({ fingerprints: [fingerprint] })
+    await expectCode(first, PGP_ERROR.CANCELLED)
+    await store.submitUnlock(fingerprint, PASS)
+    await second
+  })
+})
+
+describe('idle lock and logout', () => {
+  it('locks everything after 15 idle minutes, and activity postpones it', async () => {
+    const { fingerprint } = await createAlice()
+    store.plaintext = { 1: { text: 'secret', signature: { status: 'none' } } }
+
+    vi.useFakeTimers()
+    store.touch()
+    vi.advanceTimersByTime(14 * 60 * 1000)
+    expect(store.isUnlocked(fingerprint)).toBe(true)
+    store.touch()
+    vi.advanceTimersByTime(14 * 60 * 1000)
+    expect(store.isUnlocked(fingerprint)).toBe(true)
+    vi.advanceTimersByTime(60 * 1000 + 1)
+    expect(store.isUnlocked(fingerprint)).toBe(false)
+    expect(store.plaintext).toEqual({})
+  })
+
+  it('is wiped by the shared logout hook', async () => {
+    await createAlice()
+    store.plaintext = { 1: { text: 'secret', signature: { status: 'none' } } }
+    expect(store.unlocked).toHaveLength(1)
+
+    resetUserScopedCaches()
+
+    expect(store.ownKeys).toEqual([])
+    expect(store.contacts).toEqual([])
+    expect(store.unlocked).toEqual([])
+    expect(store.plaintext).toEqual({})
+    expect(store.loaded).toBe(false)
+    // …and a later session starts from nothing.
+    server.rows.length = 0
+    await store.load()
+    expect(store.ownKeys).toEqual([])
+  })
+
+  it('rejects a pending passphrase prompt on logout', async () => {
+    const { fingerprint } = await createAlice()
+    store.lock()
+    const pending = store.ensureUnlocked({ fingerprints: [fingerprint] })
+    await vi.waitFor(() => expect(store.unlockRequest).not.toBeNull())
+    store.reset()
+    await expectCode(pending, PGP_ERROR.CANCELLED)
+  })
+})
+
+describe('contacts and recipients', () => {
+  it('adds a contact and finds it by address', async () => {
+    const info = await store.addContact(carol.payload.publicKey)
+    expect(info.fingerprint).toBe(carol.payload.fingerprint)
+    expect(store.contacts).toHaveLength(1)
+    expect(store.contacts[0]).toMatchObject({ kind: 'contact', emails: ['carol@example.net'] })
+
+    const found = await store.lookupKeys(['Carol@Example.net', 'nobody@example.net', 'not-an-address'])
+    expect(Object.keys(found).sort()).toEqual(['carol@example.net', 'nobody@example.net'])
+    expect(found['carol@example.net']).toHaveLength(1)
+    expect(found['nobody@example.net']).toEqual([])
+  })
+
+  it('never uploads a private key as a contact', async () => {
+    await expectCode(store.addContact(carol.payload.privateKey), PGP_ERROR.KEY_NOT_PUBLIC)
+    expect(server.calls.add).toBe(0)
+  })
+
+  it('removes a contact', async () => {
+    await store.addContact(carol.payload.publicKey)
+    await store.removeKey(store.contacts[0].keyId)
+    expect(store.contacts).toEqual([])
+    expect((await store.lookupKeys(['carol@example.net']))['carol@example.net']).toEqual([])
+  })
+
+  it('caches lookups and refreshes them after a change', async () => {
+    await store.lookupKeys(['carol@example.net'])
+    await store.lookupKeys(['carol@example.net'])
+    expect(server.calls.lookup).toHaveLength(1)
+
+    await store.addContact(carol.payload.publicKey)
+    expect((await store.lookupKeys(['carol@example.net']))['carol@example.net']).toHaveLength(1)
+    expect(server.calls.lookup).toHaveLength(2)
+  })
+
+  it('splits a long address list into requests the Worker accepts', async () => {
+    const emails = Array.from({ length: 120 }, (_, index) => `user${index}@example.com`)
+    await store.lookupKeys(emails)
+    expect(server.calls.lookup.map((chunk) => chunk.length)).toEqual([50, 50, 20])
+  })
+
+  it('tells ready, missing and unusable recipients apart', async () => {
+    await store.addContact(carol.payload.publicKey)
+    const old = await openpgp.generateKey({
+      userIDs: [{ email: 'old@example.com' }],
+      type: 'ecc',
+      curve: 'curve25519Legacy',
+      format: 'object',
+      date: new Date(Date.now() - 20 * 86_400_000),
+      keyExpirationTime: 86_400,
+    })
+    await store.addContact(old.publicKey.armor())
+
+    const status = await store.recipientStatus(['carol@example.net', 'nobody@example.net', 'old@example.com'])
+    expect(status['carol@example.net']).toMatchObject({ state: 'ready' })
+    expect(status['carol@example.net'].keys).toHaveLength(1)
+    expect(status['nobody@example.net']).toEqual({ state: 'missing', keys: [] })
+    expect(status['old@example.com']).toEqual({ state: 'unusable', keys: [], reason: PGP_ERROR.KEY_EXPIRED })
+  })
+
+  it('prefers a usable key when an address has an old and a new one', async () => {
+    const old = await openpgp.generateKey({
+      userIDs: [{ email: 'carol@example.net' }],
+      type: 'ecc',
+      curve: 'curve25519Legacy',
+      format: 'object',
+      date: new Date(Date.now() - 20 * 86_400_000),
+      keyExpirationTime: 86_400,
+    })
+    await store.addContact(old.publicKey.armor())
+    await store.addContact(carol.payload.publicKey)
+    const status = await store.recipientStatus(['carol@example.net'])
+    expect(status['carol@example.net'].state).toBe('ready')
+    expect(status['carol@example.net'].keys).toHaveLength(1)
+  })
+
+  it('serves the public key for download', async () => {
+    const { keyId } = await (async () => {
+      await store.addContact(carol.payload.publicKey)
+      return store.contacts[0]
+    })()
+    const exported = await store.exportPublicKey({ keyId })
+    expect(exported).toContain('BEGIN PGP PUBLIC KEY BLOCK')
+    await createAlice()
+    expect(await store.exportPublicKey(store.ownKeys[0])).toBe(store.ownKeys[0].publicKey)
+  })
+})
+
+describe('reading messages', () => {
+  async function aliceAndCarol() {
+    const alice = await createAlice()
+    await store.addContact(carol.payload.publicKey)
+    return alice
+  }
+
+  it('decrypts a message to an own key and verifies the sender from the directory', async () => {
+    const alice = await aliceAndCarol()
+    const armored = await encryptText({
+      text: 'Merhaba Alice',
+      publicKeys: [alice.publicKey],
+      signingKey: carol.unlocked,
+    })
+
+    const view = await store.decryptInline({ emailId: 7, armored, senderEmail: 'Carol@example.net' })
+    expect(view.text).toBe('Merhaba Alice')
+    expect(view.signature).toMatchObject({ status: SIGNATURE_STATUS.VALID, fingerprint: carol.payload.fingerprint })
+    expect(store.plaintext[7]).toEqual(view)
+
+    // Locking takes the plaintext back out of view.
+    store.lock()
+    expect(store.plaintext).toEqual({})
+  })
+
+  it('asks for the passphrase when the addressed key is locked', async () => {
+    const alice = await aliceAndCarol()
+    const armored = await encryptText({ text: 'locked mail', publicKeys: [alice.publicKey] })
+    store.lock()
+
+    const reading = store.decryptInline({ emailId: 1, armored, senderEmail: 'carol@example.net' })
+    await vi.waitFor(() => expect(store.unlockRequest).toEqual({ fingerprints: [alice.fingerprint] }))
+    await store.submitUnlock(alice.fingerprint, PASS)
+
+    const view = await reading
+    expect(view.text).toBe('locked mail')
+    // Unsigned, so nothing to verify.
+    expect(view.signature).toEqual({ status: SIGNATURE_STATUS.NONE })
+  })
+
+  it('reports a sender whose key is not in the directory as "unknown"', async () => {
+    const alice = await createAlice()
+    const armored = await encryptText({ text: 'who?', publicKeys: [alice.publicKey], signingKey: carol.unlocked })
+    const view = await store.decryptInline({ emailId: 1, armored, senderEmail: 'carol@example.net' })
+    expect(view.signature.status).toBe(SIGNATURE_STATUS.UNKNOWN)
+  })
+
+  it('does not trust a key that is only claimed by the message', async () => {
+    // The directory holds a *different* key for the sender's address.
+    const alice = await createAlice()
+    const impostor = await generateOwnKey({ email: 'carol@example.net', passphrase: PASS })
+    await store.addContact(impostor.payload.publicKey)
+    const armored = await encryptText({ text: 'x', publicKeys: [alice.publicKey], signingKey: carol.unlocked })
+    const view = await store.decryptInline({ emailId: 1, armored, senderEmail: 'carol@example.net' })
+    expect(view.signature.status).toBe(SIGNATURE_STATUS.UNKNOWN)
+  })
+
+  it('says when the mail is not for any of the reader\'s keys, or there is no key', async () => {
+    const stranger = await generateOwnKey({ email: 'stranger@example.com', passphrase: PASS })
+    const armored = await encryptText({ text: 'x', publicKeys: [stranger.payload.publicKey] })
+
+    await expectCode(store.decryptInline({ emailId: 1, armored, senderEmail: 'a@example.com' }), PGP_ERROR.NO_OWN_KEY)
+    await createAlice()
+    await expectCode(store.decryptInline({ emailId: 1, armored, senderEmail: 'a@example.com' }), PGP_ERROR.NOT_FOR_YOU)
+    expect(store.plaintext).toEqual({})
+  })
+
+  it('verifies a clear-signed mail without unlocking anything', async () => {
+    await aliceAndCarol()
+    store.lock()
+    const armored = await signText({ text: 'signed only', signingKey: carol.unlocked })
+
+    const verified = await store.verifySigned({ armored, senderEmail: 'carol@example.net' })
+    expect(verified.text).toBe('signed only')
+    expect(verified.signature.status).toBe(SIGNATURE_STATUS.VALID)
+    expect(store.unlockRequest).toBeNull()
+
+    const tampered = await store.verifySigned({ armored: armored.replace('signed only', 'signed ONLY'), senderEmail: 'carol@example.net' })
+    expect(tampered.signature.status).toBe(SIGNATURE_STATUS.INVALID)
+  })
+
+  it('decrypts the encrypted part of a PGP/MIME mail', async () => {
+    const alice = await aliceAndCarol()
+    const mime = [
+      'Content-Type: multipart/mixed; boundary="b"',
+      '',
+      '--b',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'mime body',
+      '--b',
+      'Content-Type: text/plain; name="note.txt"',
+      'Content-Disposition: attachment; filename="note.txt"',
+      '',
+      'inside',
+      '--b--',
+      '',
+    ].join('\r\n')
+    const armored = await encryptText({ text: mime, publicKeys: [alice.publicKey], signingKey: carol.unlocked })
+
+    const view = await store.decryptMime({ emailId: 3, armored, senderEmail: 'carol@example.net' })
+    expect(view.text).toContain('mime body')
+    expect(view.signature.status).toBe(SIGNATURE_STATUS.VALID)
+    expect(store.plaintext[3].text).toContain('mime body')
+  })
+})

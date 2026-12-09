@@ -500,6 +500,12 @@ jobs:
           # effective default until the user chooses another one.
           ensure_column user_preferences default_sender_account_id "INTEGER REFERENCES account(account_id) ON DELETE SET NULL"
 
+          # v3.25: the OpenPGP key store behind /api/pgp/*. Purely additive and
+          # idempotent (every statement is IF NOT EXISTS), so it is applied
+          # unconditionally before the Worker that queries it is deployed.
+          echo "🔑 Applying non-destructive migration: migrations/v3_25_pgp_keys.sql"
+          pnpm wrangler d1 execute "$DB_ID" --remote --yes --file migrations/v3_25_pgp_keys.sql
+
           # v3.15: Message-ID uniqueness scoped to one receiving mailbox, so a
           # retried webhook / Cloudflare delivery cannot store the same message
           # twice. Legacy duplicate rows are preserved: when any exist the unique

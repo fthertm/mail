@@ -22,4 +22,5 @@ import '../api/telegram-api'
 import '../api/oauth-api'
 import '../api/avatar-api'
 import '../api/session-api'
+import '../api/pgp-api'
 export default app;

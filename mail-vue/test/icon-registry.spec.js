@@ -60,6 +60,19 @@ const OTHER_REQUIRED_ICONS = [
   'solar:users-group-rounded-linear',
 ]
 
+// OpenPGP key manager, composer toggles and message status bar.
+const PGP_ICONS = [
+  'solar:key-linear',
+  'solar:lock-linear',
+  'solar:lock-keyhole-linear',
+  'solar:lock-keyhole-minimalistic-unlocked-linear',
+  'solar:shield-check-linear',
+  'solar:shield-warning-linear',
+  'solar:question-circle-linear',
+  'solar:verified-check-linear',
+  'solar:danger-triangle-linear',
+]
+
 // Icons that were already bundled before the regression: the fix must not come
 // at the cost of dropping them.
 const PRE_EXISTING_ICONS = [
@@ -80,7 +93,7 @@ describe('local icon registry', () => {
     await import('@/icons/index.js')
   })
 
-  it.each([...new Set([...REPORTED_ICONS, ...OTHER_REQUIRED_ICONS, ...PRE_EXISTING_ICONS])])(
+  it.each([...new Set([...REPORTED_ICONS, ...OTHER_REQUIRED_ICONS, ...PGP_ICONS, ...PRE_EXISTING_ICONS])])(
     'resolves %s without the Iconify API',
     (name) => {
       expect(getIcon(name)).toBeTruthy()

@@ -25,6 +25,7 @@ const v3_13 = read('v3_13_sessions.sql');
 const v3_14 = read('v3_14_user_preferences.sql');
 const v3_16 = read('v3_16_send_lifecycle.sql');
 const v3_16_indexes = read('v3_16_send_lifecycle_indexes.sql');
+const v3_25 = read('v3_25_pgp_keys.sql');
 
 // The guarded ALTERs the workflow runs, in workflow order. Columns belonging to
 // a table created by a migration are added only after that migration ran.
@@ -125,6 +126,9 @@ function applyExistingInstallPath(db) {
 	db.exec(v3_16);
 	ensureColumns(db, POST_TABLE_COLUMNS);
 	db.exec(v3_16_indexes);
+
+	// v3.25 — OpenPGP key store; additive, applied unconditionally.
+	db.exec(v3_25);
 }
 
 function deployedSchema(db) {
@@ -185,6 +189,29 @@ describeSqlite('existing-installation schema path', () => {
 
 		const result = await verifyDeployedSchema({ execute, log: () => {}, errorLog: () => {} });
 		expect(result).toEqual({ ok: true, missing: [], violations: [] });
+	});
+
+	it('applies the OpenPGP key store migration from the workflow', () => {
+		expect(workflow).toContain('migrations/v3_25_pgp_keys.sql');
+	});
+
+	it('keeps the own/contact key invariant inside the migration itself', () => {
+		const db = legacyDatabase();
+		applyExistingInstallPath(db);
+		const insert = (kind, fingerprint, privateKey) => db
+			.prepare("INSERT INTO pgp_key (user_id, kind, fingerprint, public_key, private_key) VALUES (1, ?, ?, 'pub', ?)")
+			.run(kind, fingerprint, privateKey);
+
+		// An own key must carry its (passphrase-protected) private block…
+		expect(() => insert('own', 'A'.repeat(40), '')).toThrow();
+		// …and a contact key must never carry one.
+		expect(() => insert('contact', 'B'.repeat(40), 'secret')).toThrow();
+		expect(() => insert('other', 'C'.repeat(40), '')).toThrow();
+
+		insert('own', 'D'.repeat(40), 'secret');
+		insert('contact', 'E'.repeat(40), '');
+		// One row per (user, fingerprint).
+		expect(() => insert('contact', 'E'.repeat(40), '')).toThrow();
 	});
 
 	it('applies every guarded column the workflow declares', () => {

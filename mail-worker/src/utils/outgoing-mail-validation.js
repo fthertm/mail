@@ -17,7 +17,7 @@ function requireSafeHeader(value, field, { optional = false } = {}) {
 	return value;
 }
 
-function isMailbox(value) {
+export function isMailbox(value) {
 	if (typeof value !== 'string' || CONTROL.test(value) || value !== value.trim() || value.length > 254) return false;
 	const at = value.lastIndexOf('@');
 	if (at < 1 || at !== value.indexOf('@') || at > 64 || at === value.length - 1) return false;

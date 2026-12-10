@@ -25,6 +25,29 @@ describe('outbound Cc/Bcc provider payloads', () => {
 		expect(mocks.resendSend.mock.calls.at(-1)[1]).toEqual({ idempotencyKey: 'operation-123' });
 	});
 
+	it('leaves out an empty HTML or text part instead of sending an empty string', async () => {
+		mocks.resendSend.mockResolvedValue({ data: { id: 'plain-text-only' } });
+		const base = {
+			name: 'Mail', accountEmail: 'sender@example.com', receiveEmail: ['to@example.net'],
+			subject: 'Armored', attachments: [],
+		};
+
+		// Encrypted / signed PGP mail: plain text, no HTML.
+		await emailService.sendByResend('token', { ...base, text: '-----BEGIN PGP MESSAGE-----', html: '' });
+		let payload = mocks.resendSend.mock.calls.at(-1)[0];
+		expect(payload.text).toBe('-----BEGIN PGP MESSAGE-----');
+		expect(payload).not.toHaveProperty('html');
+
+		await emailService.sendByResend('token', { ...base, text: '', html: '<p>only html</p>' });
+		payload = mocks.resendSend.mock.calls.at(-1)[0];
+		expect(payload.html).toBe('<p>only html</p>');
+		expect(payload).not.toHaveProperty('text');
+
+		// Ordinary mail keeps both parts.
+		await emailService.sendByResend('token', { ...base, text: 'body', html: '<p>body</p>' });
+		expect(mocks.resendSend.mock.calls.at(-1)[0]).toMatchObject({ text: 'body', html: '<p>body</p>' });
+	});
+
 	it('adds Cc and Bcc only when supplied', async () => {
 		mocks.resendSend.mockResolvedValue({ data: { id: 'cc-bcc' } });
 		await emailService.sendByResend('token', {

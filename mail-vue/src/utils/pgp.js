@@ -67,6 +67,10 @@ export const PGP_ERROR = Object.freeze({
   DECRYPT_FAILED: 'pgpErrDecryptFailed',
   MESSAGE_DAMAGED: 'pgpErrMessageDamaged',
   NO_OWN_KEY: 'pgpErrNoOwnKey',
+  NO_SENDER_KEY: 'pgpErrNoSenderKey',
+  RECIPIENTS_NOT_READY: 'pgpErrRecipientsNotReady',
+  BODY_TOO_LARGE: 'pgpErrBodyTooLarge',
+  EMPTY_TEXT: 'pgpErrEmptyText',
   CANCELLED: 'pgpErrCancelled',
   SERVER_CONFLICT: 'pgpErrServerConflict',
   SERVER_FAILED: 'pgpErrServerFailed',
@@ -203,33 +207,51 @@ function assertPassphrase(passphrase) {
  */
 export function wrapLongLines(text, maxOctets = MAX_SIGNED_LINE_OCTETS) {
   const encoder = new TextEncoder()
-  const octets = (value) => encoder.encode(value).length
   return String(text ?? '')
     .split('\n')
-    .map((line) => {
-      if (octets(line) <= maxOctets) return line
-      const out = []
-      let rest = line
-      while (octets(rest) > maxOctets) {
-        // Longest prefix (by code point) that still fits.
-        const points = [...rest]
-        let size = 0
-        let count = 0
-        while (count < points.length && size + octets(points[count]) <= maxOctets) {
-          size += octets(points[count])
-          count += 1
-        }
-        if (count === 0) count = 1 // a limit smaller than one character must still make progress
-        let cut = count
-        const space = points.slice(0, count).lastIndexOf(' ')
-        if (space > count / 2) cut = space + 1 // keep the break after the space
-        out.push(points.slice(0, cut).join('').trimEnd())
-        rest = points.slice(cut).join('')
-      }
-      out.push(rest)
-      return out.join('\n')
-    })
+    .map((line) => (encoder.encode(line).length <= maxOctets ? line : wrapOneLine(line, maxOctets)))
     .join('\n')
+}
+
+/** UTF-8 length of one code point, as TextEncoder would write it (a lone surrogate becomes U+FFFD). */
+function utf8Length(point) {
+  const code = point.codePointAt(0)
+  return code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4
+}
+
+// One pass over the line: the line is split into code points once and every cut
+// continues where the last one stopped. (Re-splitting the remainder for each cut
+// made a single 1 MiB line take seconds, on the main thread, while signing.)
+function wrapOneLine(line, maxOctets) {
+  const points = [...line]
+  const sizes = points.map(utf8Length)
+  let remaining = sizes.reduce((sum, size) => sum + size, 0)
+  const out = []
+  let start = 0
+  while (remaining > maxOctets) {
+    // Longest run of code points that still fits.
+    let size = 0
+    let count = 0
+    while (start + count < points.length && size + sizes[start + count] <= maxOctets) {
+      size += sizes[start + count]
+      count += 1
+    }
+    if (count === 0) count = 1 // a limit smaller than one character must still make progress
+    let cut = count
+    let space = -1
+    for (let index = start + count - 1; index >= start; index -= 1) {
+      if (points[index] === ' ') {
+        space = index - start
+        break
+      }
+    }
+    if (space > count / 2) cut = space + 1 // keep the break after the space
+    out.push(points.slice(start, start + cut).join('').trimEnd())
+    for (let index = start; index < start + cut; index += 1) remaining -= sizes[index]
+    start += cut
+  }
+  if (start < points.length) out.push(points.slice(start).join(''))
+  return out.join('\n')
 }
 
 /* ------------------------------------------------------------------------ */
@@ -298,6 +320,28 @@ export function findPgpBlock(text) {
     }
   }
   return null
+}
+
+/**
+ * The readable text of a clear-signed block, without the armor: for quoting a
+ * signed mail in a reply, where the signature would only be noise. This does NOT
+ * verify anything — it is the text as written, with dash-escaping undone.
+ */
+export function clearsignedBody(armored) {
+  const lines = String(armored ?? '').replace(/\r\n?/g, '\n').split('\n')
+  const begin = lines.findIndex((line) => BEGIN_SIGNED.test(line.trimEnd()))
+  if (begin === -1) return ''
+  // Armor headers (Hash: …) end at the first blank line.
+  let start = begin + 1
+  while (start < lines.length && lines[start].trim() !== '') start += 1
+  start += 1
+  let end = start
+  while (end < lines.length && !BEGIN_SIGNATURE.test(lines[end].trimEnd())) end += 1
+  return lines
+    .slice(start, end)
+    .map((line) => (line.startsWith('- ') ? line.slice(2) : line).trimEnd())
+    .join('\n')
+    .trim()
 }
 
 const KEY_BLOCK = /-----BEGIN PGP (PUBLIC|PRIVATE) KEY BLOCK-----[\s\S]*?-----END PGP \1 KEY BLOCK-----/g

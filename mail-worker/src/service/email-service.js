@@ -1128,10 +1128,14 @@ const emailService = {
 			from: `"${params.name.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}" <${params.accountEmail}>`,
 			to: [...params.receiveEmail],
 			subject: params.subject,
-			text: params.text,
-			html: params.html,
 			attachments: await this.toResendAttachments(params.attachments)
 		};
+
+		// PGP mail (encrypted or signed in the browser) is plain text only, so the
+		// HTML part is empty. A missing part is left out rather than sent as an
+		// empty string, which providers do not all accept.
+		if (params.text) sendForm.text = params.text;
+		if (params.html) sendForm.html = params.html;
 
 		if (params.cc?.length) sendForm.cc = [...params.cc];
 		if (params.bcc?.length) sendForm.bcc = [...params.bcc];

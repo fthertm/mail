@@ -103,6 +103,35 @@ describe('wrapLongLines', () => {
     for (const part of wrapped.split('\n')) expect(encoder.encode(part).length).toBeLessThanOrEqual(900)
     expect(wrapped.replaceAll('\n', '')).toBe(word)
   })
+
+  it('keeps characters outside the BMP whole', () => {
+    const word = '😀'.repeat(500) // 4 octets and two UTF-16 units each
+    const wrapped = wrapLongLines(word)
+    const encoder = new TextEncoder()
+    for (const part of wrapped.split('\n')) {
+      expect(encoder.encode(part).length).toBeLessThanOrEqual(900)
+      expect([...part].every((character) => character === '😀')).toBe(true)
+    }
+    expect(wrapped.replaceAll('\n', '')).toBe(word)
+  })
+
+  it('still makes progress when the limit is smaller than one character', () => {
+    expect(wrapLongLines('€€€', 2)).toBe('€\n€\n€')
+  })
+
+  it('wraps one huge line in a single pass', () => {
+    const line = `${'lorem ipsum dolor '.repeat(60_000)}end` // ≈ 1 MiB, no line break
+    const started = performance.now()
+    const wrapped = wrapLongLines(line)
+    // This used to take about thirteen seconds: every cut re-split the whole remainder.
+    expect(performance.now() - started).toBeLessThan(2000)
+
+    const encoder = new TextEncoder()
+    const parts = wrapped.split('\n')
+    expect(parts.length).toBeGreaterThan(1000)
+    for (const part of parts) expect(encoder.encode(part).length).toBeLessThanOrEqual(900)
+    expect(wrapped.split(/\s+/).join(' ')).toBe(line)
+  })
 })
 
 describe('findPgpBlock', () => {

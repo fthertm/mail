@@ -35,6 +35,8 @@ import { registerUserScopedCacheReset } from '@/utils/user-scoped-cache.js'
  *  - `plaintext` (reactive, memory only): decrypted message views by email id.
  *    Cleared whenever keys are locked, so locking really takes the mail back
  *    out of view.
+ *  - `signed` (reactive, memory only): the verified text of clear-signed mail by
+ *    email id. It is the mail's own body, not a secret, so locking keeps it.
  */
 
 const IDLE_LOCK_MS = 15 * 60 * 1000
@@ -47,6 +49,9 @@ const lookupCache = new Map()
 let idleTimer = null
 let loadPromise = null
 let pendingUnlock = null
+// Bumped whenever keys are wiped. A decryption that was running at that moment
+// notices and drops its result instead of putting plaintext back into view.
+let lockEpoch = 0
 
 function armIdleTimer() {
   clearTimeout(idleTimer)
@@ -74,6 +79,7 @@ export const usePgpStore = defineStore('pgp', {
     // Set while the passphrase dialog should be open: { fingerprints }.
     unlockRequest: null,
     plaintext: {},
+    signed: {},
   }),
 
   getters: {
@@ -137,6 +143,7 @@ export const usePgpStore = defineStore('pgp', {
     dropUnlocked(fingerprint) {
       wipeUnlockedKey(unlockedKeys.get(fingerprint))
       unlockedKeys.delete(fingerprint)
+      lockEpoch += 1
       this.syncUnlocked()
       this.plaintext = {}
       armIdleTimer()
@@ -149,6 +156,7 @@ export const usePgpStore = defineStore('pgp', {
         wipeUnlockedKey(unlockedKeys.get(target))
         unlockedKeys.delete(target)
       }
+      lockEpoch += 1
       this.syncUnlocked()
       this.plaintext = {}
       armIdleTimer()
@@ -174,21 +182,26 @@ export const usePgpStore = defineStore('pgp', {
 
     /**
      * Make sure one of the given own keys is unlocked, asking for the passphrase
-     * when none is. Rejects with `CANCELLED` if the user closes the dialog.
+     * when none is. Rejects with `CANCELLED` if the user closes the dialog, or
+     * with `KEY_LOCKED` straight away when `prompt` is false (used to decrypt
+     * quietly in the background, only when no passphrase is needed).
      *
-     * @param {{ fingerprints?: string[] | null }} [options] candidate keys; all
-     *   own keys when omitted
+     * @param {{ fingerprints?: string[] | null, prompt?: boolean }} [options]
+     *   candidate keys (all own keys when omitted) and whether to ask
      * @returns {Promise<Array<{ fingerprint: string, key: object }>>} the
      *   unlocked candidates
      */
-    async ensureUnlocked({ fingerprints = null } = {}) {
+    async ensureUnlocked({ fingerprints = null, prompt = true } = {}) {
       await this.load()
       const wanted = (fingerprints ?? this.ownKeys.map((key) => key.fingerprint)).filter((fingerprint) =>
         this.ownKeys.some((key) => key.fingerprint === fingerprint),
       )
       if (!wanted.length) throw new PgpError(PGP_ERROR.NO_OWN_KEY)
 
-      if (!wanted.some((fingerprint) => unlockedKeys.has(fingerprint))) await this.requestUnlock(wanted)
+      if (!wanted.some((fingerprint) => unlockedKeys.has(fingerprint))) {
+        if (!prompt) throw new PgpError(PGP_ERROR.KEY_LOCKED)
+        await this.requestUnlock(wanted)
+      }
       armIdleTimer()
       return wanted
         .filter((fingerprint) => unlockedKeys.has(fingerprint))
@@ -384,24 +397,42 @@ export const usePgpStore = defineStore('pgp', {
     /* --------------------------------------------------- reading messages */
 
     /**
-     * Decrypt an inline `-----BEGIN PGP MESSAGE-----` block of a received mail
-     * and remember the result in memory under `emailId`.
+     * Decrypt `input` with whichever own key it is addressed to, checking any
+     * signature against the sender's directory keys.
+     *
+     * @param {{ input: string | Uint8Array, senderEmail: string, binary?: boolean,
+     *   prompt?: boolean }} options `binary`: return the plaintext as bytes
+     * @returns {Promise<{ data: string | Uint8Array, filename?: string, signature: object }>}
      */
-    async decryptInline({ emailId, armored, senderEmail }) {
+    async openMessage({ input, senderEmail, binary = false, prompt = true }) {
       await this.load()
       if (!this.ownKeys.length) throw new PgpError(PGP_ERROR.NO_OWN_KEY)
       const addressed = await selectKeysForMessage(
-        armored,
+        input,
         this.ownKeys.map((key) => ({ id: key.fingerprint, publicKey: key.publicKey })),
       )
       if (!addressed.length) throw new PgpError(PGP_ERROR.NOT_FOR_YOU)
 
-      const keys = await this.ensureUnlocked({ fingerprints: addressed })
+      const keys = await this.ensureUnlocked({ fingerprints: addressed, prompt })
+      const epoch = lockEpoch
+      const verificationKeys = await this.verificationKeysFor(senderEmail)
       const result = await decryptMessage({
-        armored,
+        armored: input,
         privateKeys: keys.map(({ key }) => key),
-        verificationKeys: await this.verificationKeysFor(senderEmail),
+        verificationKeys,
+        binary,
       })
+      // The keys were locked while this ran: what they decrypted must not come back.
+      if (epoch !== lockEpoch) throw new PgpError(PGP_ERROR.KEY_LOCKED)
+      return result
+    },
+
+    /**
+     * Decrypt an inline `-----BEGIN PGP MESSAGE-----` block of a mail and
+     * remember the result in memory under `emailId`.
+     */
+    async decryptInline({ emailId, armored, senderEmail, prompt = true }) {
+      const result = await this.openMessage({ input: armored, senderEmail, prompt })
       const view = { text: result.data, signature: result.signature }
       this.plaintext = { ...this.plaintext, [emailId]: view }
       return view
@@ -409,34 +440,47 @@ export const usePgpStore = defineStore('pgp', {
 
     /**
      * Same as `decryptInline` for the encrypted part of a PGP/MIME mail: the
-     * decrypted bytes are a MIME entity, parsed into text (and HTML).
+     * decrypted bytes are a MIME entity, parsed into text, HTML and attachments.
      */
-    async decryptMime({ emailId, armored, senderEmail }) {
-      await this.load()
-      if (!this.ownKeys.length) throw new PgpError(PGP_ERROR.NO_OWN_KEY)
-      const addressed = await selectKeysForMessage(
-        armored,
-        this.ownKeys.map((key) => ({ id: key.fingerprint, publicKey: key.publicKey })),
-      )
-      if (!addressed.length) throw new PgpError(PGP_ERROR.NOT_FOR_YOU)
-
-      const keys = await this.ensureUnlocked({ fingerprints: addressed })
-      const result = await decryptMessage({
-        armored,
-        privateKeys: keys.map(({ key }) => key),
-        verificationKeys: await this.verificationKeysFor(senderEmail),
-        binary: true,
-      })
+    async decryptMime({ emailId, armored, senderEmail, prompt = true }) {
+      const result = await this.openMessage({ input: armored, senderEmail, binary: true, prompt })
       const { parsePgpMime } = await import('@/utils/pgp-mime.js')
       const entity = await parsePgpMime(result.data)
-      const view = { text: entity.text, html: entity.html, signature: result.signature }
+      const view = {
+        text: entity.text,
+        html: entity.html,
+        attachments: entity.attachments,
+        signature: result.signature,
+      }
       this.plaintext = { ...this.plaintext, [emailId]: view }
       return view
     },
 
-    /** Verify a clear-signed block. Needs no unlocked key. */
-    async verifySigned({ armored, senderEmail }) {
-      return verifyCleartext({ armored, verificationKeys: await this.verificationKeysFor(senderEmail) })
+    /**
+     * Decrypt an encrypted attachment (raw OpenPGP bytes). The result is handed
+     * back to the caller and not kept: it is a download, not something to read.
+     */
+    async decryptAttachment({ bytes, senderEmail, prompt = true }) {
+      const result = await this.openMessage({ input: bytes, senderEmail, binary: true, prompt })
+      return { data: result.data, filename: result.filename || '', signature: result.signature }
+    },
+
+    /** Take a decrypted message out of view again (the keys stay unlocked). */
+    forget(emailId) {
+      const { [emailId]: _removed, ...rest } = this.plaintext
+      this.plaintext = rest
+    },
+
+    /**
+     * Verify a clear-signed block and remember the verified text under
+     * `emailId`: that text, not the mail body, is what the reader then shows.
+     * Needs no unlocked key.
+     */
+    async verifySigned({ emailId, armored, senderEmail }) {
+      const result = await verifyCleartext({ armored, verificationKeys: await this.verificationKeysFor(senderEmail) })
+      const view = { text: result.text, signature: result.signature }
+      if (emailId !== undefined && emailId !== null) this.signed = { ...this.signed, [emailId]: view }
+      return view
     },
 
     /* ------------------------------------------------------------- reset */
@@ -445,6 +489,7 @@ export const usePgpStore = defineStore('pgp', {
     reset() {
       for (const key of unlockedKeys.values()) wipeUnlockedKey(key)
       unlockedKeys.clear()
+      lockEpoch += 1
       lookupCache.clear()
       clearTimeout(idleTimer)
       idleTimer = null

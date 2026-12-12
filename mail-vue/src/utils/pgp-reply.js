@@ -15,7 +15,8 @@ export function mailBodyText(email) {
   return email?.content ? htmlToPlainText(String(email.content), { dropQuotes: false }) : ''
 }
 
-const around = (block, inner) => [block?.before, inner, block?.after].filter(Boolean).join('\n\n')
+/** `inner` with the text that stood before and after the PGP block in the mail. */
+export const withSurroundingText = (block, inner) => [block?.before, inner, block?.after].filter(Boolean).join('\n\n')
 
 /**
  * @param {object} email the mail being answered (`text` and/or `content`)
@@ -29,10 +30,10 @@ const around = (block, inner) => [block?.before, inner, block?.after].filter(Boo
 export function pgpQuoteFor(email, view = null) {
   const block = findPgpBlock(mailBodyText(email))
   if (view && typeof view.text === 'string') {
-    return { kind: 'encrypted', text: block?.kind === 'message' ? around(block, view.text) : view.text }
+    return { kind: 'encrypted', text: block?.kind === 'message' ? withSurroundingText(block, view.text) : view.text }
   }
   if (!block) return { kind: 'none', text: null }
-  if (block.kind === 'signed') return { kind: 'signed', text: around(block, clearsignedBody(block.armored)) }
+  if (block.kind === 'signed') return { kind: 'signed', text: withSurroundingText(block, clearsignedBody(block.armored)) }
   return { kind: 'encrypted', text: null }
 }
 

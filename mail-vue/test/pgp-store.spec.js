@@ -3,7 +3,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { usePgpStore } from '@/store/pgp.js'
-import { PGP_ERROR, PgpError, SIGNATURE_STATUS, encryptText, generateOwnKey, loadOpenPgp, signText } from '@/utils/pgp.js'
+import { PGP_ERROR, PgpError, SIGNATURE_STATUS, encryptBytes, encryptText, generateOwnKey, loadOpenPgp, signText } from '@/utils/pgp.js'
 import { resetUserScopedCaches } from '@/utils/user-scoped-cache.js'
 
 // An in-memory stand-in for the Worker's /pgp routes, with the same contract:
@@ -13,6 +13,8 @@ const server = vi.hoisted(() => ({
   rows: [],
   nextId: 1,
   failAdd: false,
+  // Runs while a lookup is in flight (to lock the keys at an awkward moment).
+  onLookup: null,
   calls: { list: 0, own: 0, lookup: [], add: 0, delete: 0 },
 }))
 
@@ -36,6 +38,7 @@ vi.mock('@/request/pgp.js', () => {
     },
     lookupPgpKeys: async (emails) => {
       server.calls.lookup.push(emails)
+      server.onLookup?.()
       return server.rows.filter((row) => row.emails.some((email) => emails.includes(email))).map((row) => ({ ...meta(row), publicKey: row.publicKey }))
     },
     exportPgpKey: async (keyId) => {
@@ -82,7 +85,7 @@ let carol
 beforeEach(async () => {
   setActivePinia(createPinia())
   store = usePgpStore()
-  Object.assign(server, { rows: [], nextId: 1, failAdd: false, calls: { list: 0, own: 0, lookup: [], add: 0, delete: 0 } })
+  Object.assign(server, { rows: [], nextId: 1, failAdd: false, onLookup: null, calls: { list: 0, own: 0, lookup: [], add: 0, delete: 0 } })
   openpgp ??= await loadOpenPgp()
   carol ??= await generateOwnKey({ name: 'Carol', email: 'carol@example.net', passphrase: PASS })
 })
@@ -488,5 +491,78 @@ describe('reading messages', () => {
     expect(view.text).toContain('mime body')
     expect(view.signature.status).toBe(SIGNATURE_STATUS.VALID)
     expect(store.plaintext[3].text).toContain('mime body')
+    // The attachment inside the encryption comes along, as bytes.
+    expect(view.attachments).toHaveLength(1)
+    expect(view.attachments[0]).toMatchObject({ filename: 'note.txt' })
+    expect(new TextDecoder().decode(view.attachments[0].content)).toContain('inside')
+  })
+
+  it('decrypts quietly, without a prompt, only when a key is already unlocked', async () => {
+    const alice = await aliceAndCarol()
+    const armored = await encryptText({ text: 'quiet', publicKeys: [alice.publicKey] })
+
+    // Unlocked (createKey left it so): no dialog needed.
+    expect((await store.decryptInline({ emailId: 1, armored, senderEmail: 'carol@example.net', prompt: false })).text).toBe('quiet')
+
+    // Locked: it refuses instead of opening the passphrase dialog.
+    store.lock()
+    await expectCode(store.decryptInline({ emailId: 2, armored, senderEmail: 'carol@example.net', prompt: false }), PGP_ERROR.KEY_LOCKED)
+    expect(store.unlockRequest).toBeNull()
+    expect(store.plaintext).toEqual({})
+  })
+
+  it('leaves no plaintext in view when the keys are locked while a mail is being decrypted', async () => {
+    const alice = await aliceAndCarol()
+    const armored = await encryptText({ text: 'in flight', publicKeys: [alice.publicKey] })
+
+    // The sender lookup runs after the key was unlocked and before the text is
+    // decrypted: lock right there, like the idle timer or a click on "Lock" could.
+    server.onLookup = () => store.lock()
+    const reading = store.decryptInline({ emailId: 5, armored, senderEmail: 'carol@example.net' })
+
+    const error = await reading.then(() => null, (caught) => caught)
+    expect(error).toBeInstanceOf(PgpError)
+    expect(store.plaintext).toEqual({})
+    expect(store.unlocked).toEqual([])
+  })
+
+  it('takes one decrypted message out of view and leaves the others', async () => {
+    const alice = await aliceAndCarol()
+    for (const emailId of [1, 2]) {
+      const armored = await encryptText({ text: `mail ${emailId}`, publicKeys: [alice.publicKey] })
+      await store.decryptInline({ emailId, armored, senderEmail: 'carol@example.net' })
+    }
+
+    store.forget(1)
+    expect(Object.keys(store.plaintext)).toEqual(['2'])
+    // The key is still unlocked: forgetting a view is not locking.
+    expect(store.unlocked).toEqual([alice.fingerprint])
+  })
+
+  it('decrypts an encrypted attachment and verifies its signature', async () => {
+    const alice = await aliceAndCarol()
+    const data = new Uint8Array([0, 1, 2, 250, 251, 252])
+    const encrypted = await encryptBytes({ data, filename: 'blob.bin', publicKeys: [alice.publicKey], signingKey: carol.unlocked })
+
+    const file = await store.decryptAttachment({ bytes: encrypted, senderEmail: 'carol@example.net' })
+    expect([...file.data]).toEqual([...data])
+    expect(file.filename).toBe('blob.bin')
+    expect(file.signature.status).toBe(SIGNATURE_STATUS.VALID)
+    // A download is not kept in the store.
+    expect(store.plaintext).toEqual({})
+  })
+
+  it('remembers the verified text of a clear-signed mail, and keeps it when locking', async () => {
+    await aliceAndCarol()
+    const armored = await signText({ text: 'signed only', signingKey: carol.unlocked })
+
+    await store.verifySigned({ emailId: 9, armored, senderEmail: 'carol@example.net' })
+    expect(store.signed[9]).toMatchObject({ text: 'signed only', signature: { status: SIGNATURE_STATUS.VALID } })
+
+    // It is the mail's own body, not a secret: locking does not take it away. Logging out does.
+    store.lock()
+    expect(store.signed[9]).toBeTruthy()
+    store.reset()
+    expect(store.signed).toEqual({})
   })
 })

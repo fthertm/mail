@@ -1,0 +1,151 @@
+import { describe, expect, it } from 'vitest'
+import { blobTypeFor, pgpAttachments, pgpMessageInfo, pgpView, plainFileName } from '../src/utils/pgp-reader.js'
+
+const MESSAGE_BLOCK = [
+  '-----BEGIN PGP MESSAGE-----',
+  '',
+  'wcBMA0xyz',
+  '=abcd',
+  '-----END PGP MESSAGE-----',
+].join('\n')
+
+const SIGNED_BLOCK = [
+  '-----BEGIN PGP SIGNED MESSAGE-----',
+  'Hash: SHA256',
+  '',
+  'hello',
+  '-----BEGIN PGP SIGNATURE-----',
+  '',
+  'iQEzBAEBCAAdFiEE',
+  '=wxyz',
+  '-----END PGP SIGNATURE-----',
+].join('\n')
+
+const mail = (extra = {}) => ({ emailId: 11, text: '', content: '', attachments: [], ...extra })
+
+describe('pgpMessageInfo', () => {
+  it('leaves ordinary mail alone', () => {
+    expect(pgpMessageInfo(mail({ text: 'See you at noon.' })).kind).toBe('none')
+    expect(pgpMessageInfo(mail({ content: '<p>See you at noon.</p>' })).kind).toBe('none')
+    expect(pgpMessageInfo(mail()).kind).toBe('none')
+    expect(pgpMessageInfo(null).kind).toBe('none')
+  })
+
+  it('finds an encrypted block, with the text around it', () => {
+    const info = pgpMessageInfo(mail({ text: `Hi,\n\n${MESSAGE_BLOCK}\n\nBye` }))
+    expect(info.kind).toBe('encrypted')
+    expect(info.block).toMatchObject({ kind: 'message', before: 'Hi,', after: 'Bye' })
+    expect(info.block.armored).toContain('BEGIN PGP MESSAGE')
+  })
+
+  it('finds a clear-signed block', () => {
+    expect(pgpMessageInfo(mail({ text: SIGNED_BLOCK })).kind).toBe('signed')
+  })
+
+  it('finds a block in an HTML-only mail', () => {
+    const content = `<div>${MESSAGE_BLOCK.split('\n').join('<br>')}</div>`
+    expect(pgpMessageInfo(mail({ content })).kind).toBe('encrypted')
+  })
+
+  it('does not take a cut-off block (a list preview) for a message', () => {
+    expect(pgpMessageInfo(mail({ text: '-----BEGIN PGP MESSAGE-----\n\nwcBMA0x' })).kind).toBe('none')
+  })
+
+  it('recognises PGP/MIME by its payload part', () => {
+    const payload = { attId: 5, filename: 'encrypted.asc', mimeType: 'application/octet-stream' }
+    const info = pgpMessageInfo(mail({ attachments: [{ attId: 4, mimeType: 'application/pgp-encrypted' }, payload] }))
+    expect(info.kind).toBe('mime')
+    expect(info.mimeAttachment).toBe(payload)
+  })
+
+  it('follows the mail when it changes', () => {
+    const message = mail({ text: 'plain' })
+    expect(pgpMessageInfo(message).kind).toBe('none')
+    message.text = MESSAGE_BLOCK
+    expect(pgpMessageInfo(message).kind).toBe('encrypted')
+  })
+})
+
+describe('pgpView', () => {
+  const encrypted = mail({ text: `Hi,\n\n${MESSAGE_BLOCK}\n\nBye` })
+  const signature = { status: 'valid' }
+
+  it('has nothing to show until the mail is decrypted or verified', () => {
+    for (const message of [encrypted, mail({ text: SIGNED_BLOCK }), mail({ attachments: [{ filename: 'encrypted.asc' }] })]) {
+      expect(pgpView(message, pgpMessageInfo(message), { plaintext: {}, signed: {} })).toBeNull()
+    }
+  })
+
+  it('shows the decrypted text between the text that surrounded the block', () => {
+    const view = pgpView(encrypted, pgpMessageInfo(encrypted), { plaintext: { 11: { text: 'secret', signature } } })
+    expect(view).toMatchObject({ text: 'Hi,\n\nsecret\n\nBye', html: '', signature })
+  })
+
+  it('shows the verified text of a clear-signed mail, not what the body claims', () => {
+    const message = mail({ text: SIGNED_BLOCK })
+    const view = pgpView(message, pgpMessageInfo(message), { signed: { 11: { text: 'verified text', signature } } })
+    expect(view.text).toBe('verified text')
+  })
+
+  it('hands over the text, the HTML and the files of a PGP/MIME mail', () => {
+    const message = mail({ attachments: [{ filename: 'encrypted.asc' }] })
+    const content = new Uint8Array([1, 2, 3])
+    const view = pgpView(message, pgpMessageInfo(message), {
+      plaintext: { 11: { text: 'body', html: '<p>body</p>', attachments: [{ filename: 'a.bin', content }], signature } },
+    })
+    expect(view).toMatchObject({ text: 'body', html: '<p>body</p>', attachments: [{ filename: 'a.bin', content }] })
+  })
+
+  it('ignores a view that belongs to a mail of another kind, and mail that was never saved', () => {
+    const plain = mail({ text: 'plain' })
+    expect(pgpView(plain, pgpMessageInfo(plain), { plaintext: { 11: { text: 'x' } } })).toBeNull()
+    expect(pgpView({ ...encrypted, emailId: 0 }, pgpMessageInfo(encrypted), { plaintext: { 0: { text: 'x' } } })).toBeNull()
+  })
+})
+
+describe('pgpAttachments', () => {
+  it('lists encrypted attachments under their real name', () => {
+    const message = mail({
+      from: { name: 'Carol', email: 'carol@example.net' },
+      attachments: [{ attId: 1, filename: 'plan.pdf.pgp', size: 10 }, { attId: 2, filename: 'photo.png', size: 5 }],
+    })
+    const list = pgpAttachments(message, pgpMessageInfo(message), null)
+    expect(list.map((att) => att.filename)).toEqual(['plan.pdf', 'photo.png'])
+    // The sender travels with it: that is whose key the file's signature is checked against.
+    expect(list[0]).toMatchObject({ attId: 1, pgp: { source: 'file', senderEmail: 'carol@example.net' } })
+    expect(list[1].pgp).toBeUndefined()
+  })
+
+  it('keeps a file whose name is only the extension', () => {
+    expect(plainFileName('.pgp')).toBe('.pgp')
+    expect(plainFileName('notes.GPG')).toBe('notes')
+    expect(plainFileName('')).toBe('')
+  })
+
+  it('hides the PGP/MIME plumbing once the mail is decrypted, and lists the files inside it', () => {
+    const control = { attId: 4, filename: 'version', mimeType: 'application/pgp-encrypted' }
+    const payload = { attId: 5, filename: 'encrypted.asc', mimeType: 'application/octet-stream' }
+    const message = mail({ attachments: [control, payload] })
+    const info = pgpMessageInfo(message)
+
+    // Before: only the payload (so the raw message can still be saved).
+    expect(pgpAttachments(message, info, null)).toEqual([payload])
+
+    const content = new Uint8Array([9, 9])
+    const view = { attachments: [{ filename: 'inside.txt', mimeType: 'text/plain', content }] }
+    const after = pgpAttachments(message, info, view)
+    expect(after).toHaveLength(1)
+    expect(after[0]).toMatchObject({ filename: 'inside.txt', size: 2, pgp: { source: 'memory', content } })
+  })
+})
+
+describe('blobTypeFor', () => {
+  it('gives only what can be shown in place a real type', () => {
+    expect(blobTypeFor('scan.PDF')).toBe('application/pdf')
+    expect(blobTypeFor('a.jpeg')).toBe('image/jpeg')
+    // Never a type the browser would render as a page.
+    expect(blobTypeFor('page.html')).toBe('application/octet-stream')
+    expect(blobTypeFor('logo.svg')).toBe('application/octet-stream')
+    expect(blobTypeFor('noextension')).toBe('application/octet-stream')
+  })
+})

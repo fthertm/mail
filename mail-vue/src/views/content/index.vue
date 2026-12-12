@@ -142,7 +142,10 @@
               <el-alert v-if="message.status === 4" :closable="false" :title="$t('complained')" class="email-msg" type="warning" show-icon />
               <el-alert v-if="message.status === 5" :closable="false" :title="$t('delayed')" class="email-msg" type="warning" show-icon />
 
-              <el-scrollbar class="htm-scrollbar" :class="!message.attachments?.length ? 'bottom-distance' : ''" @click="copyCodeBlock">
+              <!-- OpenPGP: "decrypt" / signature status. Renders nothing for ordinary mail. -->
+              <pgp-message-bar :message="message" />
+
+              <el-scrollbar class="htm-scrollbar" :class="!attachmentsOf(message).length ? 'bottom-distance' : ''" @click="copyCodeBlock">
                 <!-- Remote content is opt-in. The body stays untouched until the
                      reader asks for it, so a tracking pixel never fires. -->
                 <div v-if="showRemoteImagesBar(message)" class="remote-images-bar">
@@ -151,6 +154,25 @@
                   <button class="nova-secondary-button" type="button" @click.stop="allowRemoteImages(message)">{{ $t('showImages') }}</button>
                 </div>
 
+                <!-- A decrypted (or signature-verified) PGP mail is shown from the PGP
+                     store instead of the body, which is only armor. Its text goes
+                     through the same plain-text path as any other mail; HTML from a
+                     PGP/MIME mail goes through the same sandboxed frame, with remote
+                     images always off (an encrypted mail must not phone home). -->
+                <template v-if="pgpFor(message)">
+                  <MailHtmlFrame
+                      v-if="pgpFor(message).html"
+                      class="shadow-html"
+                      :html="pgpFor(message).html"
+                      :text="pgpFor(message).text"
+                      :allow-images="false"
+                      :theme="uiStore.dark ? 'dark' : 'light'"
+                      :background="readerBodyBackground"
+                      :title="message.subject || ''"
+                  />
+                  <div v-else class="email-text" v-html="quotedBody(pgpFor(message).text)"></div>
+                </template>
+                <template v-else>
                 <!-- HTML path: sanitized, then rendered inside its own sandboxed
                      document. The markup never enters this DOM, so it cannot
                      reach the store, the session or LocalStorage. Quoted history
@@ -172,25 +194,27 @@
                 <div v-else-if="messageBodyKind(message) === 'markdown'" class="email-text email-markdown" v-html="markdownBody(message)"></div>
                 <!-- Plain-text path: same quote treatment, rendered from the parser. -->
                 <div v-else-if="messageBodyKind(message) === 'plain'" class="email-text" v-html="quotedBody(message.text)"></div>
+                </template>
               </el-scrollbar>
 
               <!-- Never leave the body silently blank: show why + retry. -->
-              <div v-if="messageBodyKind(message) === 'none'" class="message-empty">
+              <div v-if="messageBodyKind(message) === 'none' && pgpKindOf(message) !== 'mime'" class="message-empty">
                 <span>{{ $t('bodyLoadFailMsg') }}</span>
                 <button class="nova-secondary-button" type="button" @click.stop="fetchPrimaryBody">{{ $t('retry') }}</button>
               </div>
 
-              <div class="att" v-if="message.attachments?.length > 0">
+              <div class="att" v-if="attachmentsOf(message).length > 0">
                 <div class="att-title">
                   <span>{{$t('attachments')}}</span>
-                  <span>{{$t('attCount',{total: message.attachments.length})}}</span>
+                  <span>{{$t('attCount',{total: attachmentsOf(message).length})}}</span>
                 </div>
                 <div class="att-box">
-                  <div class="att-item" v-for="att in message.attachments" :key="att.attId || att.key">
+                  <div class="att-item" v-for="att in attachmentsOf(message)" :key="att.attId || att.key">
                     <div class="att-icon" @click="previewAttachment(att)">
                       <Icon v-bind="getIconByName(att.filename)" />
                     </div>
                     <div class="att-name" :class="{ 'is-risky': isRiskyAttachment(att) }" @click="handleAttachmentClick(att)">
+                      <Icon v-if="att.pgp?.source === 'file'" class="att-lock" icon="solar:lock-keyhole-linear" width="14" height="14" :title="$t('pgpEncryptedAttachment')" />
                       {{ att.filename }}
                       <!-- An attachment that the OS would run is called out, not
                            silently handed over. -->
@@ -273,6 +297,11 @@ import {MAIL_BODY_TYPE, blockRemoteResources, prepareMarkdownBody, normalizeNest
 import { enhancePlainTextCodeBlocks } from '@/utils/code-blocks.js'
 import {looksLikeHtmlDocument} from '@/utils/mail-body-hint.js'
 import {attachmentRisk} from '@/utils/attachment-risk.js'
+import PgpMessageBar from '@/components/pgp-message-bar/index.vue'
+import {usePgpStore} from '@/store/pgp.js'
+import {PGP_ERROR, PgpError, SIGNATURE_STATUS} from '@/utils/pgp.js'
+import {blobTypeFor, pgpAttachments, pgpMessageInfo, pgpView} from '@/utils/pgp-reader.js'
+import {isCancelled, pgpErrorMessage} from '@/utils/pgp-ui.js'
 import {alertNewMail} from '@/utils/new-mail-alert.js'
 import {DEFAULT_PALETTES} from '@/utils/theme-palette.js'
 import {playReaderOpen, playReaderClose, readerUnmounted} from '@/utils/mail-transition.js'
@@ -467,7 +496,77 @@ function messageStackPosition(index, total) {
  * therefore never renders `message.content` and never shows quoted history.
  */
 function collapsedPreview(message) {
+  // An encrypted mail's first paragraph is ciphertext; a decrypted one must not
+  // leak into a collapsed card. Say what it is instead.
+  if (pgpKindOf(message) === 'encrypted' || pgpKindOf(message) === 'mime') return t('pgpEncryptedPreview')
   return message.preview || ''
+}
+
+/* ------------------------------------------------------------------ OpenPGP */
+
+const pgpStore = usePgpStore()
+
+const pgpKindOf = (message) => pgpMessageInfo(message).kind
+
+/** What replaces the body of a PGP mail once it is decrypted or verified, if anything. */
+const pgpFor = (message) => pgpView(message, pgpMessageInfo(message), pgpStore)
+
+// The attachment list of every message, with encrypted files under their real
+// name and the files found inside a decrypted PGP/MIME mail added to it.
+const attachmentLists = computed(() => {
+  const lists = new Map()
+  for (const message of thread.value.messages) {
+    const info = pgpMessageInfo(message)
+    lists.set(message.id, pgpAttachments(message, info, pgpView(message, info, pgpStore)))
+  }
+  return lists
+})
+
+const attachmentsOf = (message) => attachmentLists.value.get(message.id) || message.attachments || []
+
+// Decrypted text is rendered through the shared quote cache: once a decrypted
+// view goes away (keys locked, "Hide"), its text must not linger there.
+watch(
+  () => Object.keys(pgpStore.plaintext).length,
+  (count, before) => {
+    if (count < before) quotedBodyCache.clear()
+  },
+)
+
+/**
+ * The bytes of an attachment as a Blob. An encrypted one (`name.pgp`) is
+ * decrypted here, in the browser, after the encrypted bytes came from the
+ * server; the files of a decrypted PGP/MIME mail are already in memory.
+ */
+async function loadAttachmentBlob(att) {
+  if (att.pgp?.source === 'memory') {
+    return new Blob([att.pgp.content], {type: blobTypeFor(att.filename)})
+  }
+
+  const blob = await fetchAttachmentBlob(att.attId)
+  if (att.pgp?.source !== 'file') return blob
+
+  const file = await pgpStore.decryptAttachment({
+    bytes: new Uint8Array(await blob.arrayBuffer()),
+    senderEmail: att.pgp.senderEmail || '',
+  })
+  if (file.signature?.status === SIGNATURE_STATUS.INVALID) {
+    try {
+      await ElMessageBox.confirm(t('pgpAttachmentSigInvalid', {name: att.filename || ''}), t('warning'), {
+        type: 'warning',
+        confirmButtonText: t('download'),
+        cancelButtonText: t('cancel'),
+      })
+    } catch {
+      throw new PgpError(PGP_ERROR.CANCELLED)
+    }
+  }
+  return new Blob([file.data], {type: blobTypeFor(att.filename)})
+}
+
+/** What to tell the reader when an attachment could not be opened. */
+function attachmentFailureMessage(att, error) {
+  return att.pgp ? pgpErrorMessage(error, t) : t('reqFailErrorMsg')
 }
 
 // Plain-text bodies are parsed into quote-aware markup (see utils/quoted-text).
@@ -1383,15 +1482,16 @@ async function downloadAttachment(att) {
   }
 
   try {
-    const blob = await fetchAttachmentBlob(att.attId)
+    const blob = await loadAttachmentBlob(att)
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
     link.download = att.filename || 'attachment'
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 60_000)
-  } catch {
-    ElMessage.error(t('reqFailErrorMsg'))
+  } catch (error) {
+    if (isCancelled(error)) return
+    ElMessage.error(attachmentFailureMessage(att, error))
   }
 }
 
@@ -1405,10 +1505,10 @@ async function downloadAttachment(att) {
  */
 async function previewAttachment(att) {
   const attId = Number(att?.attId) || 0
-  if (!attId || !canPreviewAttachment(att)) return
+  if ((!attId && !att?.pgp) || !canPreviewAttachment(att)) return
 
   try {
-    const blob = await fetchAttachmentBlob(attId)
+    const blob = await loadAttachmentBlob(att)
 
     if (isPdf(att)) {
       openPdfPreview(URL.createObjectURL(blob), att.filename)
@@ -1420,8 +1520,9 @@ async function previewAttachment(att) {
     srcList.push(previewUrl)
     showPreview.value = true
   } catch (error) {
+    if (isCancelled(error)) return
     console.error('Mail: attachment preview failed', error)
-    ElMessage.error(t('reqFailErrorMsg'))
+    ElMessage.error(attachmentFailureMessage(att, error))
   }
 }
 
@@ -2242,6 +2343,13 @@ defineExpose({
    in the download confirmation. */
 .att-name.is-risky {
   color: var(--el-color-warning);
+}
+
+/* An attachment that is decrypted in the browser when it is opened. */
+.att-name .att-lock {
+  margin-right: 4px;
+  vertical-align: -2px;
+  color: var(--nm-accent);
 }
 
 .att-risk {

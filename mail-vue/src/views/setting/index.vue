@@ -176,22 +176,6 @@
       </div>
     </section>
 
-    <section v-if="section === 'personalization'" class="settings-section language">
-      <h2 class="settings-section-title">{{ $t('language') }}</h2>
-      <div class="settings-panel"><div class="settings-row settings-control-row">
-      <span class="settings-row-title">{{ $t('language') }}</span>
-      <el-select
-          :model-value="langSelect"
-          class="language-select"
-          placeholder="Select"
-          @change="changeLang"
-      >
-        <el-option label="简体中文" value="zh" @pointerdown.prevent.stop="changeLang('zh')"/>
-        <el-option label="English" value="en" @pointerdown.prevent.stop="changeLang('en')"/>
-      </el-select>
-      </div></div>
-    </section>
-
     <section v-if="section === 'personalization'" class="settings-section time-format">
       <h2 class="settings-section-title">{{ $t('timeFormat') }}</h2>
       <div class="settings-panel"><div class="settings-row settings-control-row">
@@ -486,7 +470,6 @@ async function changeMailDensity(density) {
 const setPwdLoading = ref(false)
 const setNameShow = ref(false)
 const accountName = ref(null)
-const langSelect = ref(settingStore.lang)
 const timeFormatNow = ref(new Date())
 const timeFormatOptions = computed(() => [
   { value: '24h', label: t('timeFormat24h'), example: formatTime(timeFormatNow.value, '24h') },
@@ -529,15 +512,11 @@ const loginAlerts = reactive({ email: true, telegram: false, telegramAvailable: 
 const themeImportInput = ref(null)
 const colorInputs = reactive({})
 
-const themeOptions = computed(() => {
-  const zh = settingStore.lang === 'zh'
-
-  return [
-    { value: 'light', label: zh ? '浅色' : 'Light' },
-    { value: 'dark', label: zh ? '深色' : 'Dark' },
-    { value: 'system', label: zh ? '跟随系统' : 'System' },
-  ]
-})
+const themeOptions = [
+  { value: 'light', label: 'Light' },
+  { value: 'dark', label: 'Dark' },
+  { value: 'system', label: 'System' },
+]
 
 function selectTheme(mode, event) {
   applyThemeTransition(mode, event)
@@ -963,17 +942,6 @@ function setName() {
   })
 }
 
-function changeLang(lang) {
-  let setting = {}
-  try {
-    setting = JSON.parse(localStorage.getItem('setting') || '{}')
-  } catch (e) {
-    setting = {}
-  }
-  localStorage.setItem('setting', JSON.stringify({...setting, lang}))
-  window.location.reload()
-}
-
 const pwdShow = ref(false)
 const form = reactive({
   password: '',
@@ -1191,12 +1159,6 @@ function submitPwd() {
 
   .profile-value .settings-text-action { margin-left: auto; }
 
-  .language {
-    .language-select {
-      width: min(100%, 180px);
-    }
-  }
-
   .settings-control-row { justify-content: space-between; }
 
   .time-format-options {
@@ -1380,7 +1342,6 @@ function submitPwd() {
 }
 
 .mail-density-setting { order: 1; }
-.language { order: 2; }
 .appearance { order: 3; }
 .time-format { order: 4; }
 .swipe-actions-setting { order: 5; }

@@ -1,12 +1,11 @@
 import dayjs from 'dayjs'
-import 'dayjs/locale/zh-cn'
 import utc from 'dayjs/plugin/utc'
 import timezone from 'dayjs/plugin/timezone'
 import {useSettingStore} from "@/store/setting.js";
 const settingStore = useSettingStore();
 dayjs.extend(utc)
 dayjs.extend(timezone)
-dayjs.locale(settingStore.lang === 'en' ? 'en' : 'zh-cn')
+dayjs.locale('en')
 export function deviceTimeZone() {
     return Intl.DateTimeFormat().resolvedOptions().timeZone
 }
@@ -27,8 +26,7 @@ export function formatTime(time, timeFormat = settingStore.timeFormat) {
 }
 
 export function formatDateTime(time, timeFormat = settingStore.timeFormat) {
-    const locale = settingStore.lang === 'en' ? 'en' : 'zh-CN'
-    return new Intl.DateTimeFormat(locale, {
+    return new Intl.DateTimeFormat('en', {
         dateStyle: 'medium', timeStyle: 'short', hour12: timeFormat === '12h',
         timeZone: deviceTimeZone(),
     }).format(localDate(time).toDate())
@@ -41,44 +39,21 @@ export function fromNow(date) {
     const diffMinutes = now.diff(d, 'minute');
     const diffHours = now.diff(d, 'hour');
     const isToday = now.isSame(d, 'day');
-    if (settingStore.lang === 'en') {
 
-        if (isToday) {
-            if (diffSeconds < 60) return `Just now`;
-            if (diffMinutes < 60) return `${diffMinutes} min ago`;
-            if (diffHours < 2) return `${diffHours} hour${diffHours > 1 ? 's' : ''} ago`;
-            return formatTime(date);
-        }
-
-        if (now.subtract(1, 'day').isSame(d, 'day')) {
-            return d.format('MMM D');
-        }
-
-        return d.year() === now.year()
-            ? d.format('MMM D')
-            : d.format('YYYY/MM/DD');
-
-
-    } else {
-
-        if (isToday) {
-            if (diffSeconds < 60) return `几秒前`;
-            if (diffMinutes < 60) return `${diffMinutes}分钟前`;
-            if (diffHours >= 1 && diffHours < 2) return '1小时前';
-            return formatTime(date);
-        }
-        else if (now.subtract(1, 'day').isSame(d, 'day')) {
-            return `昨天 ${formatTime(date)}`;
-        }
-        else if (now.subtract(2, 'day').isSame(d, 'day')) {
-            return `前天 ${formatTime(date)}`;
-        }
-        return d.year() === now.year()
-            ? d.format('M月D日')
-            : d.format('YYYY/M/D');
-
+    if (isToday) {
+        if (diffSeconds < 60) return `Just now`;
+        if (diffMinutes < 60) return `${diffMinutes} min ago`;
+        if (diffHours < 2) return `${diffHours} hour${diffHours > 1 ? 's' : ''} ago`;
+        return formatTime(date);
     }
 
+    if (now.subtract(1, 'day').isSame(d, 'day')) {
+        return d.format('MMM D');
+    }
+
+    return d.year() === now.year()
+        ? d.format('MMM D')
+        : d.format('YYYY/MM/DD');
 }
 
 export function updateNow(date) {
@@ -96,20 +71,16 @@ export function formatDetailDate(time) {
 
     const isSameYear = now.year() === d.year();
 
-    if (settingStore.lang === 'en') {
-        return isSameYear
-            ? d.format('ddd, MMM D, ') + formatTime(time)
-            : d.format('ddd, MMM D, YYYY, ') + formatTime(time);
-    } else {
-        return d.format('YYYY年M月D日 ddd ') + formatTime(time);
-    }
+    return isSameYear
+        ? d.format('ddd, MMM D, ') + formatTime(time)
+        : d.format('ddd, MMM D, YYYY, ') + formatTime(time);
 }
 
 /**
  * Compact timestamp for the mobile conversation header.
  *
  * Today → clock time ("7:37 AM" / "07:37"), otherwise a short date
- * ("Sep 19" / "9月19日"). The desktop reader keeps the full
+ * ("Sep 19"). The desktop reader keeps the full
  * `formatDetailDate` string; this is only used under the 767px breakpoint.
  */
 export function formatCompactDate(time) {
@@ -121,10 +92,10 @@ export function formatCompactDate(time) {
     }
 
     if (now.year() === d.year()) {
-        return settingStore.lang === 'en' ? d.format('MMM D') : d.format('M月D日');
+        return d.format('MMM D');
     }
 
-    return settingStore.lang === 'en' ? d.format('MMM D, YYYY') : d.format('YYYY年M月D日');
+    return d.format('MMM D, YYYY');
 }
 
 /**
@@ -135,25 +106,17 @@ export function formatCompactDate(time) {
  * as one aligned set of timestamps. Anything older keeps the same calendar
  * label the list already showed.
  *
- * Today is a clock; older messages use the current interface language so a
- * Chinese Inbox keeps the day component (for example "10月2日").
+ * Today is a clock; older messages show a short calendar date.
  */
 export function formatListClock(time) {
-    const isEnglish = settingStore.lang === 'en';
-    const d = localDate(time).locale(isEnglish ? 'en' : 'zh-cn');
+    const d = localDate(time);
     const now = localDate(new Date());
 
     if (now.isSame(d, 'day')) return formatTime(time);
 
-    if (isEnglish) {
-        return now.year() === d.year()
-            ? d.format('MMM D')
-            : d.format('YYYY/MM/DD');
-    }
-
     return now.year() === d.year()
-        ? d.format('M月D日')
-        : d.format('YYYY年M月D日');
+        ? d.format('MMM D')
+        : d.format('YYYY/MM/DD');
 }
 
 export function tzDayjs(time) {
@@ -164,6 +127,3 @@ export function toUtc(time) {
     return dayjs(time).utc()
 }
 
-export function setExtend(lang) {
-    dayjs.locale(lang)
-}

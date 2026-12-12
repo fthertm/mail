@@ -1,5 +1,5 @@
 <template>
-  <el-config-provider :locale="settingStore.lang === 'zh' ? zhCn : null">
+  <el-config-provider>
     <router-view />
     <KeyboardShortcuts v-model="showShortcuts" />
     <div v-if="bootError" class="nova-boot-error" role="alert">
@@ -8,29 +8,15 @@
   </el-config-provider>
 </template>
 <script setup>
-import { useI18n } from "vue-i18n";
 import { ref, watch, onMounted, onBeforeUnmount } from "vue";
-import {useSettingStore} from "@/store/setting.js";
 import {useUiStore} from "@/store/ui.js";
-import {applyDocumentLocale} from "@/i18n/locale.js";
 import KeyboardShortcuts from '@/components/keyboard-shortcuts/index.vue'
 import {useKeyboardShortcuts} from '@/composables/use-keyboard-shortcuts.js'
-const settingStore = useSettingStore()
 const uiStore = useUiStore()
-import zhCn from 'element-plus/es/locale/lang/zh-cn';
 import('@/icons/index.js')
-const { locale } = useI18n()
 const showShortcuts = ref(false)
 const bootError = ref(Boolean(window.__NOVA_BOOT_ERROR__))
 useKeyboardShortcuts(showShortcuts)
-
-function syncLocale() {
-  locale.value = settingStore.lang
-  applyDocumentLocale(settingStore.lang)
-}
-
-syncLocale()
-watch(() => settingStore.lang, syncLocale)
 
 // Mail theme preference
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)')

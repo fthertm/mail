@@ -99,7 +99,6 @@
 import {defineOptions, nextTick, reactive, ref, watch} from "vue"
 import {Icon} from "@iconify/vue";
 import loading from "@/components/loading/index.vue";
-import {useSettingStore} from "@/store/setting.js";
 import {roleSelectUse} from "@/request/role.js";
 import {useRoleStore} from "@/store/role.js";
 import {regKeyAdd, regKeyList, regKeyClearNotUse, regKeyDelete, regKeyHistory} from "@/request/reg-key.js";
@@ -113,7 +112,6 @@ defineOptions({
 })
 
 const roleStore = useRoleStore();
-const settingStore = useSettingStore();
 const params = reactive({
   code: '',
 })
@@ -195,24 +193,11 @@ function formatUserCreateTime(regKey) {
   const currentYear = dayjs().year();
   const expireYear = createTime.year();
 
-  if (settingStore.lang === 'en') {
-
-    if (expireYear === currentYear) {
-      return createTime.format('MMM D, HH:mm');
-    } else {
-      return createTime.format('MMM D, YYYY HH:mm');
-    }
-
-  } else {
-
-    if (expireYear === currentYear) {
-      return createTime.format('M月D日 HH:mm');
-    } else {
-      return createTime.format('YYYY年M月D日 HH:mm');
-    }
-
+  if (expireYear === currentYear) {
+    return createTime.format('MMM D, HH:mm');
   }
 
+  return createTime.format('MMM D, YYYY HH:mm');
 }
 
 function formatExpireTime(expireTime) {
@@ -220,19 +205,9 @@ function formatExpireTime(expireTime) {
   const currentYear = dayjs().year();
   const expireYear = expireDate.year();
 
-  if (settingStore.lang === 'en') {
-
-    return expireYear === currentYear
-        ? expireDate.format('MMM D')
-        : expireDate.format('MMM D, YYYY');
-
-  } else {
-
-    return expireYear === currentYear
-        ? expireDate.format('M月D日')
-        : expireDate.format('YYYY年M月D日');
-
-  }
+  return expireYear === currentYear
+      ? expireDate.format('MMM D')
+      : expireDate.format('MMM D, YYYY');
 }
 
 function refresh() {

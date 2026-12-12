@@ -151,7 +151,6 @@ import {computed, nextTick, onBeforeUnmount, onMounted, ref, watch} from "vue";
 import {useSettingStore} from "@/store/setting.js";
 import {hasPerm} from "@/perm/perm.js"
 import {useI18n} from "vue-i18n";
-import {setExtend} from "@/utils/day.js"
 import {applyThemeTransition} from "@/utils/theme-transition.js"
 import {accountList} from "@/request/account.js";
 import {useAccountStore} from "@/store/account.js";
@@ -312,11 +311,6 @@ watch(() => route.fullPath, closeProfilePopup)
 
 function handleAvatarError() {
   userStore.markAvatarUnavailable(currentAvatar.value.url)
-}
-
-function changeLang(lang) {
-  setExtend(lang === 'en' ? 'en' : 'zh-cn')
-  settingStore.lang = lang
 }
 
 function openDark(e) {

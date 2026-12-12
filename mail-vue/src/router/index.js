@@ -93,6 +93,12 @@ const routes = [
                 meta: { title: 'connectedAccounts', menu: true }
             },
             {
+                path: '/settings/account-security/pgp',
+                name: 'setting-pgp',
+                component: () => import('@/views/setting/index.vue'),
+                meta: { title: 'pgpKeys', menu: true }
+            },
+            {
                 path: '/settings/account-security/sessions',
                 name: 'setting-sessions',
                 component: () => import('@/views/setting/index.vue'),

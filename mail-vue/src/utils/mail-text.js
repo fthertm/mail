@@ -139,3 +139,18 @@ export function htmlToMailText(html) {
   const document = new DOMParser().parseFromString(`<!doctype html><html><body>${source}</body></html>`, 'text/html')
   return finalize(walk(document.body)).replaceAll(NBSP, ' ')
 }
+
+/**
+ * Does the message carry pictures of its own, outside any quoted mail? A PGP
+ * message has no HTML part, so those would be lost; the composer asks first.
+ * (Pictures inside a quoted reply or forward are only references to the
+ * original and are not worth a warning.)
+ *
+ * @param {string} html
+ */
+export function hasInlineImages(html) {
+  const source = String(html ?? '')
+  if (!/<img\b/i.test(source)) return false
+  const document = new DOMParser().parseFromString(`<!doctype html><html><body>${source}</body></html>`, 'text/html')
+  return Array.from(document.body.querySelectorAll('img')).some((image) => !image.closest('blockquote, .nova-quoted'))
+}

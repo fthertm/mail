@@ -12,7 +12,7 @@
           <Icon icon="material-symbols-light:close-rounded" width="22" height="22"/>
         </div>
       </div>
-      <div class="container" :style="{ gridTemplateRows: `repeat(${headerRows}, auto) 1fr auto` }">
+      <div class="container" :style="{ gridTemplateRows: `repeat(${headerRows}, auto) 1fr ${pgpAvailable ? 'auto ' : ''}auto` }">
         <el-dropdown
             class="write-sender"
             popper-class="write-sender-popper"
@@ -76,6 +76,15 @@
         </el-input-tag>
         <el-input v-model="form.subject" :placeholder="t('subject')" />
         <tinyEditor :def-value="defValue" ref="editor" @change="change" @focus="focusChange" />
+        <pgp-compose-bar
+            v-if="pgpAvailable"
+            v-model="form.pgp"
+            :from="form.sendEmail"
+            :to="form.receiveEmail"
+            :cc="form.cc"
+            :bcc="form.bcc"
+            :disabled="pgpBusy"
+        />
         <div class="button-item">
           <div class="att-add" @click="chooseFile">
             <Icon
@@ -98,9 +107,9 @@
             </div>
           </div>
           <div>
-            <el-button type="primary" @click="sendEmail" v-if="form.sendType === 'reply'">{{ $t('reply') }}</el-button>
-            <el-button type="primary" @click="sendEmail" v-else-if="form.sendType === 'forward'">{{ $t('forward') }}</el-button>
-            <el-button type="primary" @click="sendEmail" v-else>{{ $t('send') }}</el-button>
+            <el-button type="primary" :loading="pgpBusy" @click="sendEmail" v-if="form.sendType === 'reply'">{{ $t('reply') }}</el-button>
+            <el-button type="primary" :loading="pgpBusy" @click="sendEmail" v-else-if="form.sendType === 'forward'">{{ $t('forward') }}</el-button>
+            <el-button type="primary" :loading="pgpBusy" @click="sendEmail" v-else>{{ $t('send') }}</el-button>
           </div>
         </div>
       </div>
@@ -163,6 +172,10 @@ import {
   senderChoiceFor,
 } from "@/utils/sender-resolution.js";
 import {clearAuthenticatedSession} from '@/utils/session-state.js';
+import pgpComposeBar from '@/components/pgp-compose-bar/index.vue'
+import {usePgpCompose} from '@/composables/use-pgp-compose.js'
+import {usePgpStore} from '@/store/pgp.js'
+import {pgpQuoteFor, pgpQuoteHtml} from '@/utils/pgp-reply.js'
 
 defineExpose({
   open,
@@ -214,7 +227,21 @@ const form = reactive({
   emailId: 0,
   attachments: [],
   draftId: null,
+  // Encrypt / sign this message with OpenPGP. A composer setting, not part of the mail: it is
+  // kept in drafts and never sent to the server (see sendEmail).
+  pgp: {encrypt: false, sign: false},
 })
+const pgpStore = usePgpStore()
+const {
+  busy: pgpBusy,
+  active: pgpActive,
+  available: pgpAvailable,
+  loadKeys: loadPgpKeys,
+  reset: resetPgp,
+  restore: restorePgp,
+  applyReplyDefaults: applyPgpReplyDefaults,
+  prepare: preparePgp,
+} = usePgpCompose(form)
 
 const selectRecipientList = ref([])
 const showCc = ref(false)
@@ -383,7 +410,7 @@ async function sendEmail() {
     content: form.content,
     attachmentCount: form.attachments.length,
     manyType: form.manyType,
-    sending,
+    sending: sending || pgpBusy.value,
   })
 
   if (problem) {
@@ -393,6 +420,15 @@ async function sendEmail() {
       plain: true,
     })
     return
+  }
+
+  // Encrypting and signing happen here in the browser, before the composer is
+  // hidden: a missing key, a wrong passphrase or a dismissed prompt leaves the
+  // message exactly as it was.
+  let pgpRequest = null
+  if (pgpActive.value) {
+    pgpRequest = await preparePgp()
+    if (!pgpRequest) return
   }
 
   percentMessage = ElMessage({
@@ -411,12 +447,17 @@ async function sendEmail() {
   // open conversation as soon as the API confirms.
   const sentType = form.sendType
 
-  const payload = JSON.stringify(toRaw(form))
+  // `pgp` only steers the composer. For PGP mail the prepared body and
+  // attachments replace the editor's (the HTML part is empty).
+  const mailFields = { ...toRaw(form) }
+  delete mailFields.pgp
+  const request = { ...mailFields, ...pgpRequest }
+  const payload = JSON.stringify(request)
   if (payload !== sendPayload) {
     sendKey = crypto.randomUUID()
     sendPayload = payload
   }
-  emailSend({ ...toRaw(form), idempotencyKey: sendKey }, (e) => {
+  emailSend({ ...request, idempotencyKey: sendKey }, (e) => {
     percent.value = Math.round((e.loaded * 98) / e.total)
   }).then(emailList => {
     const email = emailList[0]
@@ -497,6 +538,7 @@ function resetForm() {
   form.sendType = ''
   form.emailId = 0
   form.draftId = null
+  resetPgp()
   backReply.content = ''
   backReply.subject = ''
   backReply.receiveEmail = []
@@ -524,10 +566,13 @@ function openForward(email) {
 
   defValue.value = ''
 
+  // An encrypted mail is quoted as the user read it (decrypted), never as ciphertext.
+  const pgpQuote = pgpQuoteFor(email, pgpStore.plaintext[email.emailId])
+
   setTimeout(async () => {
-    const quotedHtml = email.content
+    const quotedHtml = pgpQuoteHtml(pgpQuote, t('pgpQuoteOmitted')) || (email.content
       ? await resolvePrivateMailImages(email.content, settingStore.settings.r2Domain)
-      : ''
+      : '')
     // `.nova-quoted` lets the editor re-skin the quoted mail for dark mode.
     defValue.value = `
       <div class="nova-quoted">
@@ -535,6 +580,7 @@ function openForward(email) {
       </div>
     `
     open()
+    applyPgpReplyDefaults(pgpQuote.kind)
 
     nextTick(() => {
       backReply.content = editor.value.getContent()
@@ -646,10 +692,12 @@ async function openReply(email, replyAll = false) {
 
   defValue.value = ''
 
+  const pgpQuote = pgpQuoteFor(email, pgpStore.plaintext[email.emailId])
+
   setTimeout(async () => {
-    const quotedHtml = email.content
+    const quotedHtml = pgpQuoteHtml(pgpQuote, t('pgpQuoteOmitted')) || (email.content
       ? await resolvePrivateMailImages(email.content, settingStore.settings.r2Domain)
-      : ''
+      : '')
     defValue.value = `
     <div></div>
     <div>
@@ -662,6 +710,7 @@ async function openReply(email, replyAll = false) {
       </article>
     </blockquote>`
     open(senderAccount)
+    applyPgpReplyDefaults(pgpQuote.kind)
 
     nextTick(() => {
       backReply.content = editor.value.getContent()
@@ -687,6 +736,7 @@ function open(preferredAccount) {
   // The dropdown is populated from the same address list, and refreshed again
   // when it is opened.
   loadSenderOptions()
+  loadPgpKeys()
   show.value = true;
   editor.value.focus()
 }
@@ -698,6 +748,9 @@ async function openDraft(draft) {
   setSenderOptions(addresses)
   Object.assign(form, {...draft})
   Object.assign(form, restoreDraftRecipients(draft))
+  // Drafts saved before PGP existed carry no flags.
+  restorePgp(draft.pgp)
+  loadPgpKeys()
   // The draft keeps the sender it stored; only one that is gone or can no longer
   // send falls back to the effective default sender.
   const sender = resolveDraftSender(draft, userStore.user, addresses, accountStore.currentAccount)

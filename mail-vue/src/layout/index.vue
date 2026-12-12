@@ -57,6 +57,9 @@
        with opacity/transform by the main layout, so an in-place dialog inside it
        would never be visible. -->
   <account-dialogs />
+  <!-- The one passphrase prompt for PGP keys; the composer, the reader and the
+       key manager all ask for it through the PGP store. -->
+  <pgp-unlock-dialog />
 </template>
 
 <script setup>
@@ -64,6 +67,7 @@ import Aside from '@/layout/aside/index.vue'
 import Header from '@/layout/header/index.vue'
 import Main from '@/layout/main/index.vue'
 import AccountDialogs from '@/components/account-dialogs/index.vue'
+import PgpUnlockDialog from '@/components/pgp-unlock-dialog/index.vue'
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import {useUiStore} from "@/store/ui.js";
 import writer from '@/layout/write/index.vue'

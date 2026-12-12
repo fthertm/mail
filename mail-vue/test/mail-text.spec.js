@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { htmlToMailText } from '@/utils/mail-text.js'
+import { hasInlineImages, htmlToMailText } from '@/utils/mail-text.js'
 
 describe('htmlToMailText', () => {
   it('returns an empty string for empty input', () => {
@@ -66,5 +66,25 @@ Bring the draft.</pre></article></blockquote>`
     expect(htmlToMailText(html)).toBe(
       'Thanks, that works.\n\nOn Mon, 3 Mar 2026, Alice <alice@example.com> wrote:\n\n> Shall we meet at 10?\n> Bring the draft.',
     )
+  })
+})
+
+describe('hasInlineImages', () => {
+  it('notices a picture the user put into the message', () => {
+    expect(hasInlineImages('<p>see<img src="data:image/png;base64,AAAA"></p>')).toBe(true)
+    expect(hasInlineImages('<div><IMG SRC="cid:abc"></div>')).toBe(true)
+  })
+
+  it('ignores a message without pictures', () => {
+    expect(hasInlineImages('')).toBe(false)
+    expect(hasInlineImages(null)).toBe(false)
+    expect(hasInlineImages('<p>an <b>image</b> of text, no tag</p>')).toBe(false)
+  })
+
+  it('ignores pictures that only belong to a quoted mail', () => {
+    expect(hasInlineImages('<p>ok</p><blockquote class="nova-quoted"><article><img src="https://x/y.png"></article></blockquote>')).toBe(false)
+    expect(hasInlineImages('<div class="nova-quoted"><p><img src="cid:logo"></p></div>')).toBe(false)
+    // …but a picture next to the quote still counts.
+    expect(hasInlineImages('<img src="cid:mine"><blockquote><img src="cid:theirs"></blockquote>')).toBe(true)
   })
 })

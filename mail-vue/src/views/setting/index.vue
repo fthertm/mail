@@ -117,6 +117,7 @@
       </div>
     </section>
     <account-addresses v-if="section === 'addresses'" />
+    <pgp-keys v-if="section === 'pgp'" />
 
     <section v-if="section === 'personalization'" class="settings-section appearance">
       <h2 class="settings-section-title">{{ $t('visualStyle') }}</h2>
@@ -400,6 +401,7 @@ import {useAccountStore} from "@/store/account.js";
 import {useI18n} from "vue-i18n";
 import {useSettingStore} from "@/store/setting.js";
 import AccountAddresses from '@/components/account-addresses/index.vue';
+import PgpKeys from '@/components/pgp-keys/index.vue';
 import {useAppVersion} from '@/composables/use-app-version.js';
 import {useUiStore} from "@/store/ui.js";
 import {getSessions, revokeSession, revokeOtherSessions, getLoginAlerts, updateLoginAlerts} from '@/request/security.js';
@@ -440,6 +442,7 @@ const section = computed(() => {
   if (path === accountPath) return 'account'
   if (path === `${accountPath}/profile`) return 'profile'
   if (path === `${accountPath}/addresses`) return 'addresses'
+  if (path === `${accountPath}/pgp`) return 'pgp'
   if (path === `${accountPath}/connected-accounts`) return 'connected'
   if (path === `${accountPath}/sessions`) return 'sessions'
   if (path === `${accountPath}/delete-account`) return 'delete'
@@ -447,10 +450,10 @@ const section = computed(() => {
   if (path === '/settings/about') return 'about'
   return 'home'
 })
-const settingsBackPath = computed(() => ['profile', 'addresses', 'connected', 'sessions', 'delete'].includes(section.value) ? accountPath : '/settings')
+const settingsBackPath = computed(() => ['profile', 'addresses', 'connected', 'pgp', 'sessions', 'delete'].includes(section.value) ? accountPath : '/settings')
 const settingsTitleKey = computed(() => ({
   account: 'accountSecurity', profile: 'profile', addresses: 'emailAddresses',
-  connected: 'connectedAccounts', sessions: 'deviceSessions', delete: 'deleteUser',
+  connected: 'connectedAccounts', pgp: 'pgpKeys', sessions: 'deviceSessions', delete: 'deleteUser',
   personalization: 'personalization', about: 'about',
 })[section.value] || 'settings')
 const accountEntries = [
@@ -460,6 +463,7 @@ const accountEntries = [
 ]
 const canDeleteAccount = computed(() => Array.isArray(userStore.user?.permKeys) && hasPerm('my:delete'))
 const securityEntries = computed(() => [
+  { path: `${accountPath}/pgp`, title: 'pgpKeys', description: 'pgpKeysDesc', icon: 'solar:key-linear' },
   { path: `${accountPath}/sessions`, title: 'deviceSessions', description: 'deviceSessionsDesc', icon: 'solar:devices-linear' },
   ...(canDeleteAccount.value ? [{ path: `${accountPath}/delete-account`, title: 'deleteUser', description: 'deleteAccountDesc', icon: 'solar:trash-bin-trash-linear', danger: true }] : []),
 ])

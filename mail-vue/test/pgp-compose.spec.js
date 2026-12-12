@@ -9,6 +9,7 @@ import {
   allRecipientAddresses,
   base64ToBytes,
   bytesToBase64,
+  pgpInputDigest,
   preparePgpMessage,
   recipientProblems,
 } from '@/utils/pgp-compose.js'
@@ -132,6 +133,46 @@ describe('helpers', () => {
       { email: 'c@example.com', state: 'unusable', reason: PGP_ERROR.KEY_EXPIRED },
     ])
     expect(recipientProblems(undefined)).toEqual([])
+  })
+
+  it('counts an address the store gave no answer for as missing', () => {
+    expect(
+      recipientProblems({ 'a@example.com': { state: 'ready', keys: ['k'] } }, ['a@example.com', 'not an address']),
+    ).toEqual([{ email: 'not an address', state: 'missing', reason: undefined }])
+  })
+
+  it('digests everything that decides the prepared message, and nothing else', async () => {
+    const base = {
+      encrypt: true,
+      sign: false,
+      fromEmail: 'Alice@Example.com',
+      to: ['carol@example.net'],
+      cc: [],
+      bcc: [],
+      text: 'hello',
+      attachments: [{ filename: 'a.txt', contentType: 'text/plain', size: 3, content: 'YWJj' }],
+    }
+    const digest = await pgpInputDigest(base)
+    expect(digest).toMatch(/^[0-9a-f]{64}$/)
+    // Address case does not matter, a copy of the same message is the same message.
+    expect(await pgpInputDigest({ ...base, fromEmail: 'alice@example.com', to: ['CAROL@example.net'] })).toBe(digest)
+    expect(await pgpInputDigest(structuredClone(base))).toBe(digest)
+    // Anything else changes it.
+    for (const change of [
+      { encrypt: false },
+      { sign: true },
+      { fromEmail: 'other@example.com' },
+      { to: ['carol@example.net', 'dave@example.net'] },
+      { cc: ['carol@example.net'] },
+      { bcc: ['carol@example.net'] },
+      { text: 'hello!' },
+      { attachments: [] },
+      { attachments: [{ ...base.attachments[0], filename: 'b.txt' }] },
+      // Same name and size, different bytes.
+      { attachments: [{ ...base.attachments[0], content: 'YWJk' }] },
+    ]) {
+      expect(await pgpInputDigest({ ...base, ...change }), JSON.stringify(change)).not.toBe(digest)
+    }
   })
 })
 
@@ -316,6 +357,15 @@ describe('what stops a message', () => {
 
     const error = await expectCode(compose({ to: ['old@example.net'] }), PGP_ERROR.RECIPIENTS_NOT_READY)
     expect(error.detail.problems).toEqual([{ email: 'old@example.net', state: 'unusable', reason: PGP_ERROR.KEY_EXPIRED }])
+  })
+
+  it('does not leave an address that is not a valid mailbox out of the encryption', async () => {
+    await store.addContact(carol.payload.publicKey)
+    const error = await expectCode(
+      compose({ to: ['carol@example.net'], cc: ['not an address'] }),
+      PGP_ERROR.RECIPIENTS_NOT_READY,
+    )
+    expect(error.detail.problems).toEqual([{ email: 'not an address', state: 'missing', reason: undefined }])
   })
 
   it('needs an own key for the sending address', async () => {

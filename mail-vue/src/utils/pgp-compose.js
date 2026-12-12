@@ -57,12 +57,17 @@ export function allRecipientAddresses({ to = [], cc = [], bcc = [] } = {}) {
  *
  * @param {Record<string, { state: string, reason?: string }>} status the result
  *   of the store's `recipientStatus`
+ * @param {string[]} [wanted] every address the message goes to. An address the
+ *   store did not answer for (it is not a valid mailbox, so there is no key to
+ *   look up) counts as missing: it must never be left out of the encryption
+ *   without anyone noticing.
  * @returns {Array<{ email: string, state: string, reason?: string }>}
  */
-export function recipientProblems(status) {
-  return Object.entries(status || {})
-    .filter(([, entry]) => entry.state !== 'ready')
-    .map(([email, entry]) => ({ email, state: entry.state, reason: entry.reason }))
+export function recipientProblems(status, wanted = Object.keys(status || {})) {
+  return wanted
+    .map((email) => [email, status?.[email]])
+    .filter(([, entry]) => entry?.state !== 'ready')
+    .map(([email, entry]) => ({ email, state: entry?.state || 'missing', reason: entry?.reason }))
 }
 
 /**
@@ -114,10 +119,11 @@ export async function preparePgpMessage({
   // asked for a passphrase.
   let recipientKeys = []
   if (encrypt) {
-    const status = await store.recipientStatus(allRecipientAddresses({ to, cc, bcc }))
-    const problems = recipientProblems(status)
+    const wanted = allRecipientAddresses({ to, cc, bcc })
+    const status = await store.recipientStatus(wanted)
+    const problems = recipientProblems(status, wanted)
     if (problems.length) throw new PgpError(PGP_ERROR.RECIPIENTS_NOT_READY, { detail: { problems } })
-    recipientKeys = Object.values(status).flatMap((entry) => entry.keys)
+    recipientKeys = wanted.flatMap((email) => status[email].keys)
   }
 
   let signingKey = null
@@ -165,4 +171,29 @@ export async function preparePgpMessage({
 
 function assertBodySize(text) {
   if (new TextEncoder().encode(text).length > PGP_MAX_BODY_BYTES) throw new PgpError(PGP_ERROR.BODY_TOO_LARGE)
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * A digest of everything that decides what `preparePgpMessage` produces, other
+ * than the keys: the options, the sender, the recipients, the text and the
+ * attachments' bytes. The composer keeps the prepared message under this digest,
+ * so sending the very same message again (after a failed attempt, say) reuses it
+ * instead of encrypting anew. A new encryption is never byte-identical to the
+ * last, and the Worker answers a repeated idempotency key with a different body
+ * by refusing it.
+ */
+export async function pgpInputDigest({ encrypt, sign, fromEmail, to = [], cc = [], bcc = [], text = '', attachments = [] }) {
+  const normalize = (list) => list.map(normalizeKeyEmail)
+  const files = []
+  for (const attachment of attachments) {
+    files.push([attachment.filename, attachment.contentType, attachment.size, await sha256Hex(attachment.content)])
+  }
+  return sha256Hex(
+    JSON.stringify([Boolean(encrypt), Boolean(sign), normalizeKeyEmail(fromEmail), normalize(to), normalize(cc), normalize(bcc), text, files]),
+  )
 }

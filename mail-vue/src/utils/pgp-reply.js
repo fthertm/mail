@@ -37,6 +37,35 @@ export function pgpQuoteFor(email, view = null) {
   return { kind: 'encrypted', text: null }
 }
 
+const squash = (text) => String(text ?? '').replace(/\s+/g, ' ').trim()
+
+/**
+ * Does the message being written still carry text the user decrypted?
+ *
+ * A reply (or forward) quotes what the reader decrypted. That is safe while the
+ * message goes out encrypted; with encryption switched off the same quote would
+ * travel in the clear, and the composer asks before it lets that happen.
+ *
+ * Some of the longest lines of the decrypted text are looked for in the composed
+ * text, ignoring line breaks and runs of spaces, so a quote that the editor
+ * prefixed with `> ` or re-flowed is still found, while a quote the user deleted
+ * is not.
+ *
+ * @param {string} composedText the message as plain text
+ * @param {string} decryptedText what was decrypted and quoted
+ */
+export function quotesDecryptedText(composedText, decryptedText) {
+  const composed = squash(composedText)
+  if (!composed) return false
+  const lines = String(decryptedText ?? '')
+    .split(/\r?\n/)
+    .map(squash)
+    .filter((line) => line.length >= 3)
+  const significant = lines.filter((line) => line.length >= 8)
+  const probes = (significant.length ? significant : lines).sort((a, b) => b.length - a.length).slice(0, 12)
+  return probes.some((line) => composed.includes(line))
+}
+
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
 const escapeHtml = (text) => String(text ?? '').replace(/[&<>"']/g, (character) => ESCAPES[character])
 

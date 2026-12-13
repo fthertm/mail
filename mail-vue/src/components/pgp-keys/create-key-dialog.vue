@@ -88,7 +88,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
 import { useAccountStore } from '@/store/account.js'
@@ -135,6 +135,11 @@ const visible = computed({
 const addresses = computed(() => {
   const own = [userStore.user?.email, ...(accountStore.addresses || []).map((account) => account.email)]
   return [...new Set(own.map(normalizeKeyEmail).filter(Boolean))]
+})
+
+// Most people have one address: start with the primary one selected.
+watch(visible, (open) => {
+  if (open && !email.value) email.value = addresses.value[0] || ''
 })
 
 function reset() {

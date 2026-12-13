@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mailBodyText, pgpQuoteFor, pgpQuoteHtml, quoteTextToHtml } from '@/utils/pgp-reply.js'
+import { mailBodyText, pgpQuoteFor, pgpQuoteHtml, quoteTextToHtml, quotesDecryptedText } from '@/utils/pgp-reply.js'
 
 const MESSAGE = ['-----BEGIN PGP MESSAGE-----', '', 'wcBMA0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '=abcd', '-----END PGP MESSAGE-----'].join('\n')
 const SIGNED = [
@@ -84,5 +84,52 @@ describe('pgpQuoteHtml', () => {
 
   it('says so when an encrypted mail was not decrypted, instead of quoting ciphertext', () => {
     expect(pgpQuoteHtml({ kind: 'encrypted', text: null }, '<Not quoted>')).toBe('<p><em>&lt;Not quoted&gt;</em></p>')
+  })
+})
+
+describe('quotesDecryptedText', () => {
+  const DECRYPTED = 'Quarterly numbers: 42\nThe launch code is 4-8-15-16-23-42.'
+
+  it('finds the quote the way the editor turns it into plain text', () => {
+    const composed = ['Thanks!', '', 'Sat, Dec 12, 09:00 Alice <alice@example.test> wrote:', '> Quarterly numbers: 42', '> The launch code is 4-8-15-16-23-42.'].join('\n')
+    expect(quotesDecryptedText(composed, DECRYPTED)).toBe(true)
+  })
+
+  it('finds it after the lines were re-flowed or the spaces changed', () => {
+    expect(quotesDecryptedText('> The launch   code is\n> 4-8-15-16-23-42.', DECRYPTED)).toBe(false)
+    expect(quotesDecryptedText('> The launch   code is 4-8-15-16-23-42.', DECRYPTED)).toBe(true)
+  })
+
+  it('does not ask once the user has deleted the quote', () => {
+    expect(quotesDecryptedText('Thanks, got the numbers.', DECRYPTED)).toBe(false)
+    expect(quotesDecryptedText('', DECRYPTED)).toBe(false)
+    expect(quotesDecryptedText('   \n  ', DECRYPTED)).toBe(false)
+  })
+
+  it('does not match on a short filler line alone', () => {
+    // "OK" and "-" are too short to tell a quote from the user's own words.
+    expect(quotesDecryptedText('OK, will do', 'OK\n-\nThe merger closes on Friday morning')).toBe(false)
+    expect(quotesDecryptedText('> The merger closes on Friday morning', 'OK\n-\nThe merger closes on Friday morning')).toBe(true)
+  })
+
+  it('still notices a very short decrypted message', () => {
+    expect(quotesDecryptedText('> Yes', 'Yes')).toBe(true)
+    expect(quotesDecryptedText('No quote here', 'Yes')).toBe(false)
+  })
+
+  it('copes with nothing to compare', () => {
+    expect(quotesDecryptedText('anything', '')).toBe(false)
+    expect(quotesDecryptedText('anything', undefined)).toBe(false)
+    expect(quotesDecryptedText(undefined, DECRYPTED)).toBe(false)
+  })
+
+  it('stays fast on a large message', () => {
+    const lines = Array.from({ length: 20000 }, (_, index) => `line number ${index} of a long decrypted message`)
+    const big = lines.join('\n')
+    const started = Date.now()
+    // Only the longest lines are probed, so quote one of those (the 5-digit ones).
+    expect(quotesDecryptedText(`> ${lines[10000]}`, big)).toBe(true)
+    expect(quotesDecryptedText('nothing of the sort', big)).toBe(false)
+    expect(Date.now() - started).toBeLessThan(1000)
   })
 })

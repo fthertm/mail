@@ -692,6 +692,7 @@ const en = {
     pgpSignOnlyNote: 'The message will be signed with your key and sent as plain text.',
     pgpImagesDropped: 'PGP messages are plain text, so images in this message will be left out. Send anyway?',
     pgpQuoteOmitted: 'The original message was encrypted and is not quoted.',
+    pgpQuoteLeak: 'This message quotes text you decrypted, but encryption is off, so that text would be sent unencrypted. Send anyway?',
 
     // PGP: reading mail
     pgpEncryptedMessage: 'This message is encrypted with OpenPGP.',

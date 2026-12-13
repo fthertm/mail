@@ -240,6 +240,7 @@ const {
   reset: resetPgp,
   restore: restorePgp,
   applyReplyDefaults: applyPgpReplyDefaults,
+  confirmQuotedPlaintext: confirmPgpQuote,
   prepare: preparePgp,
 } = usePgpCompose(form)
 
@@ -422,6 +423,9 @@ async function sendEmail() {
     return
   }
 
+  // A reply that quotes decrypted text must not leave unencrypted by accident.
+  if (!(await confirmPgpQuote())) return
+
   // Encrypting and signing happen here in the browser, before the composer is
   // hidden: a missing key, a wrong passphrase or a dismissed prompt leaves the
   // message exactly as it was.
@@ -580,7 +584,7 @@ function openForward(email) {
       </div>
     `
     open()
-    applyPgpReplyDefaults(pgpQuote.kind)
+    applyPgpReplyDefaults(pgpQuote)
 
     nextTick(() => {
       backReply.content = editor.value.getContent()
@@ -710,7 +714,7 @@ async function openReply(email, replyAll = false) {
       </article>
     </blockquote>`
     open(senderAccount)
-    applyPgpReplyDefaults(pgpQuote.kind)
+    applyPgpReplyDefaults(pgpQuote)
 
     nextTick(() => {
       backReply.content = editor.value.getContent()

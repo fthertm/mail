@@ -5,6 +5,11 @@
  * would paste a block of random-looking text into the reply. What the reply should
  * quote is what the user read: the decrypted text, when the reader has decrypted it
  * in this session. A clear-signed mail is quoted without its signature armor.
+ *
+ * Only the text the PGP block vouches for is ever quoted. Whatever stands before
+ * or after the block is neither encrypted nor signed (the reader shows it apart,
+ * under "Not signed or encrypted"), so a reply must not carry it into the
+ * conversation as if the signer had said it.
  */
 import { clearsignedBody, findPgpBlock } from '@/utils/pgp.js'
 import { htmlToPlainText } from '@/utils/quoted-text.js'
@@ -14,9 +19,6 @@ export function mailBodyText(email) {
   if (email?.text) return String(email.text)
   return email?.content ? htmlToPlainText(String(email.content), { dropQuotes: false }) : ''
 }
-
-/** `inner` with the text that stood before and after the PGP block in the mail. */
-export const withSurroundingText = (block, inner) => [block?.before, inner, block?.after].filter(Boolean).join('\n\n')
 
 /**
  * @param {object} email the mail being answered (`text` and/or `content`)
@@ -28,12 +30,10 @@ export const withSurroundingText = (block, inner) => [block?.before, inner, bloc
  *   encrypted mail that was not decrypted)
  */
 export function pgpQuoteFor(email, view = null) {
+  if (view && typeof view.text === 'string') return { kind: 'encrypted', text: view.text }
   const block = findPgpBlock(mailBodyText(email))
-  if (view && typeof view.text === 'string') {
-    return { kind: 'encrypted', text: block?.kind === 'message' ? withSurroundingText(block, view.text) : view.text }
-  }
   if (!block) return { kind: 'none', text: null }
-  if (block.kind === 'signed') return { kind: 'signed', text: withSurroundingText(block, clearsignedBody(block.armored)) }
+  if (block.kind === 'signed') return { kind: 'signed', text: clearsignedBody(block.armored) }
   return { kind: 'encrypted', text: null }
 }
 

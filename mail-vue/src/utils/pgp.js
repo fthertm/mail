@@ -803,6 +803,20 @@ function fingerprintForKeyId(keys, keyID) {
 const STATUS_RANK = { [SIGNATURE_STATUS.INVALID]: 3, [SIGNATURE_STATUS.VALID]: 2, [SIGNATURE_STATUS.UNKNOWN]: 1 }
 
 /**
+ * When the signer says the signature was made, as an ISO string ('' when it can
+ * not be read). The time is inside the signed data, so only the key holder can
+ * set it, but it tells an old message that is sent again from a new one.
+ */
+async function signatureTime(signature) {
+  try {
+    const created = (await signature.signature)?.packets?.[0]?.created
+    return created instanceof Date && !Number.isNaN(created.getTime()) ? created.toISOString() : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
  * Collapse the signatures of a message into one verdict.
  *
  * Priority is invalid > valid > unknown > none: a single bad signature taints
@@ -821,6 +835,7 @@ async function summarizeSignatures(signatures, verificationKeys) {
         status: SIGNATURE_STATUS.VALID,
         keyId,
         fingerprint: fingerprintForKeyId(verificationKeys, signature.keyID),
+        created: await signatureTime(signature),
       }
     } catch (error) {
       const reason = String(error?.message || error)

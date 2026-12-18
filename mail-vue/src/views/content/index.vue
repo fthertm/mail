@@ -171,6 +171,17 @@
                       :title="message.subject || ''"
                   />
                   <div v-else class="email-text" v-html="quotedBody(pgpFor(message).text)"></div>
+                  <!-- Text outside the armor is neither encrypted nor signed, so it is
+                       kept apart from the verified text above: plain text in its own
+                       labelled box, never folded away as a quote. -->
+                  <section v-if="pgpFor(message).outside.length" class="pgp-outside" :aria-label="$t('pgpOutsideTitle')">
+                    <header class="pgp-outside-head">
+                      <Icon icon="solar:danger-triangle-linear" width="16" height="16" />
+                      <strong>{{ $t('pgpOutsideTitle') }}</strong>
+                    </header>
+                    <p class="pgp-outside-note">{{ $t('pgpOutsideNote') }}</p>
+                    <pre v-for="(part, index) in pgpFor(message).outside" :key="index" class="pgp-outside-text">{{ part }}</pre>
+                  </section>
                 </template>
                 <template v-else>
                 <!-- HTML path: sanitized, then rendered inside its own sandboxed
@@ -2343,6 +2354,48 @@ defineExpose({
    in the download confirmation. */
 .att-name.is-risky {
   color: var(--el-color-warning);
+}
+
+/* Text that stands outside a PGP block is neither encrypted nor signed. It is
+   set apart from the verified text so it can not pass for it. */
+.pgp-outside {
+  max-width: 1100px;
+  margin: 18px 0 0;
+  padding: 10px 14px 12px;
+  border: 1px dashed var(--el-color-warning);
+  border-radius: 10px;
+  background: var(--base-fill);
+  color: var(--regular-text-color);
+  font-size: 13px;
+}
+
+.pgp-outside-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--el-color-warning);
+}
+
+.pgp-outside-note {
+  margin: 4px 0 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.pgp-outside-text {
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--light-border);
+  color: var(--nova-text-primary);
+  font-family: var(--nova-font-reading);
+  font-size: 14px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.pgp-outside-text + .pgp-outside-text {
+  margin-top: 8px;
 }
 
 /* An attachment that is decrypted in the browser when it is opened. */

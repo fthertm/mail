@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { blobTypeFor, pgpAttachments, pgpMessageInfo, pgpView, plainFileName } from '../src/utils/pgp-reader.js'
+import { blobTypeFor, outsideText, pgpAttachments, pgpMessageInfo, pgpView, plainFileName } from '../src/utils/pgp-reader.js'
 
 const MESSAGE_BLOCK = [
   '-----BEGIN PGP MESSAGE-----',
@@ -76,15 +76,23 @@ describe('pgpView', () => {
     }
   })
 
-  it('shows the decrypted text between the text that surrounded the block', () => {
+  it('shows only the decrypted text, and keeps the text that surrounded the block apart', () => {
     const view = pgpView(encrypted, pgpMessageInfo(encrypted), { plaintext: { 11: { text: 'secret', signature } } })
-    expect(view).toMatchObject({ text: 'Hi,\n\nsecret\n\nBye', html: '', signature })
+    expect(view).toMatchObject({ text: 'secret', html: '', signature, outside: ['Hi,', 'Bye'] })
   })
 
   it('shows the verified text of a clear-signed mail, not what the body claims', () => {
     const message = mail({ text: SIGNED_BLOCK })
     const view = pgpView(message, pgpMessageInfo(message), { signed: { 11: { text: 'verified text', signature } } })
     expect(view.text).toBe('verified text')
+    expect(view.outside).toEqual([])
+  })
+
+  it('never lets the text around a clear-signed block into the verified text', () => {
+    const message = mail({ text: `Pay IBAN XX00 ATTACKER today.\n\n${SIGNED_BLOCK}\n\nSent from my phone` })
+    const view = pgpView(message, pgpMessageInfo(message), { signed: { 11: { text: 'verified text', signature } } })
+    expect(view.text).toBe('verified text')
+    expect(view.outside).toEqual(['Pay IBAN XX00 ATTACKER today.', 'Sent from my phone'])
   })
 
   it('hands over the text, the HTML and the files of a PGP/MIME mail', () => {
@@ -93,13 +101,27 @@ describe('pgpView', () => {
     const view = pgpView(message, pgpMessageInfo(message), {
       plaintext: { 11: { text: 'body', html: '<p>body</p>', attachments: [{ filename: 'a.bin', content }], signature } },
     })
-    expect(view).toMatchObject({ text: 'body', html: '<p>body</p>', attachments: [{ filename: 'a.bin', content }] })
+    expect(view).toMatchObject({ text: 'body', html: '<p>body</p>', attachments: [{ filename: 'a.bin', content }], outside: [] })
   })
 
   it('ignores a view that belongs to a mail of another kind, and mail that was never saved', () => {
     const plain = mail({ text: 'plain' })
     expect(pgpView(plain, pgpMessageInfo(plain), { plaintext: { 11: { text: 'x' } } })).toBeNull()
     expect(pgpView({ ...encrypted, emailId: 0 }, pgpMessageInfo(encrypted), { plaintext: { 0: { text: 'x' } } })).toBeNull()
+  })
+})
+
+describe('outsideText', () => {
+  it('lists what stands before and after the block, in reading order', () => {
+    expect(outsideText({ before: 'Hi,', after: 'Bye' })).toEqual(['Hi,', 'Bye'])
+    expect(outsideText({ before: '', after: 'Bye' })).toEqual(['Bye'])
+    expect(outsideText({ before: 'Hi,', after: '' })).toEqual(['Hi,'])
+  })
+
+  it('does not count blank leftovers or a missing block as text', () => {
+    expect(outsideText({ before: ' \n\t', after: '\n' })).toEqual([])
+    expect(outsideText({})).toEqual([])
+    expect(outsideText(null)).toEqual([])
   })
 })
 

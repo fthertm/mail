@@ -32,6 +32,7 @@
     <div v-if="signatureLine" class="pgp-reader-signature" :class="`is-${signatureLine.tone}`">
       <Icon :icon="signatureLine.icon" width="16" height="16" />
       <span class="pgp-reader-signature-text">{{ signatureLine.text }}</span>
+      <span v-if="signatureLine.signedAt" class="pgp-reader-date">{{ signatureLine.signedAt }}</span>
       <span v-if="signatureLine.keyId" class="pgp-reader-keyid" :title="signatureLine.fingerprint">
         {{ $t('pgpSigKey', { id: signatureLine.keyId }) }}
       </span>
@@ -53,6 +54,7 @@ import { usePgpStore } from '@/store/pgp.js'
 import { PGP_ERROR, PgpError, SIGNATURE_STATUS, formatFingerprint, shortKeyId } from '@/utils/pgp.js'
 import { pgpMessageInfo, pgpView } from '@/utils/pgp-reader.js'
 import { isCancelled, pgpErrorMessage } from '@/utils/pgp-ui.js'
+import { formatDateTime } from '@/utils/day.js'
 import { fetchAttachmentBlob } from '@/utils/private-attachments.js'
 import AddContactDialog from '@/components/pgp-keys/add-contact-dialog.vue'
 
@@ -106,14 +108,20 @@ const signatureLine = computed(() => {
   const signature = view.value.signature || {}
   const email = senderEmail.value
   switch (signature.status) {
-    case SIGNATURE_STATUS.VALID:
+    case SIGNATURE_STATUS.VALID: {
+      // The signature vouches for the text inside the armor only. When the mail
+      // carries more than that, "valid" must not read as "all of this is signed".
+      const partial = Boolean(view.value.outside?.length)
       return {
-        tone: 'ok',
-        icon: 'solar:verified-check-linear',
-        text: t('pgpSigValid', { email }),
+        tone: partial ? 'warning' : 'ok',
+        icon: partial ? 'solar:danger-triangle-linear' : 'solar:verified-check-linear',
+        text: t(partial ? 'pgpSigValidPartial' : 'pgpSigValid', { email }),
+        // So a message from long ago that is sent again does not pass for a new one.
+        signedAt: signature.created ? t('pgpSigDate', { date: formatDateTime(signature.created) }) : '',
         keyId: signature.fingerprint ? shortKeyId(signature.fingerprint) : '',
         fingerprint: signature.fingerprint ? formatFingerprint(signature.fingerprint) : '',
       }
+    }
     case SIGNATURE_STATUS.INVALID:
       return { tone: 'danger', icon: 'solar:danger-triangle-linear', text: t('pgpSigInvalid', { email }) }
     case SIGNATURE_STATUS.UNKNOWN:
@@ -249,6 +257,7 @@ onMounted(() => {
 }
 
 .pgp-reader-signature-text { min-width: 0; overflow-wrap: anywhere; }
+.pgp-reader-date { color: var(--nm-text-muted); font-size: 11px; }
 .pgp-reader-keyid { color: var(--nm-text-muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 
 .pgp-reader-link {

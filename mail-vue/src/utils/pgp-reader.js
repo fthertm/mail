@@ -7,7 +7,7 @@
  */
 import { findPgpBlock } from '@/utils/pgp.js'
 import { findPgpMimeAttachment } from '@/utils/pgp-mime.js'
-import { mailBodyText, withSurroundingText } from '@/utils/pgp-reply.js'
+import { mailBodyText } from '@/utils/pgp-reply.js'
 
 /** What the composer (and most other clients) call an encrypted attachment. */
 export const ENCRYPTED_FILE_NAME = /\.(?:pgp|gpg)$/i
@@ -64,14 +64,31 @@ export function pgpMessageInfo(message) {
 }
 
 /**
+ * The text of a mail that stands outside its PGP block, in reading order.
+ *
+ * Neither the encryption nor the signature covers it: whoever handled the
+ * message could have written or changed it. Blank leftovers are not text.
+ *
+ * @param {{ before?: string, after?: string } | null} block `PgpInfo.block`
+ * @returns {string[]}
+ */
+export function outsideText(block) {
+  return [block?.before, block?.after].filter((part) => typeof part === 'string' && part.trim() !== '')
+}
+
+/**
  * What to show in place of the mail's own body, or `null` while there is
  * nothing readable yet (not decrypted, not verified).
+ *
+ * `text` is only what the PGP block vouches for. The text around the block goes
+ * in `outside`, apart from it: it must never be shown under the signature
+ * verdict, where it would read as signed.
  *
  * @param {object} message
  * @param {PgpInfo} info `pgpMessageInfo(message)`
  * @param {{ plaintext: object, signed: object }} views the store's decrypted and
  *   verified views by email id
- * @returns {{ text: string, html: string, signature: object, attachments: object[] } | null}
+ * @returns {{ text: string, html: string, signature: object, attachments: object[], outside: string[] } | null}
  */
 export function pgpView(message, info, { plaintext = {}, signed = {} } = {}) {
   const emailId = message?.emailId
@@ -80,7 +97,7 @@ export function pgpView(message, info, { plaintext = {}, signed = {} } = {}) {
   if (info.kind === 'encrypted') {
     const view = plaintext[emailId]
     if (!view || typeof view.text !== 'string') return null
-    return { text: withSurroundingText(info.block, view.text), html: '', signature: view.signature, attachments: [] }
+    return { text: view.text, html: '', signature: view.signature, attachments: [], outside: outsideText(info.block) }
   }
   if (info.kind === 'mime') {
     const view = plaintext[emailId]
@@ -90,12 +107,13 @@ export function pgpView(message, info, { plaintext = {}, signed = {} } = {}) {
       html: view.html || '',
       signature: view.signature,
       attachments: view.attachments || [],
+      outside: [],
     }
   }
   if (info.kind === 'signed') {
     const view = signed[emailId]
     if (!view || typeof view.text !== 'string') return null
-    return { text: withSurroundingText(info.block, view.text), html: '', signature: view.signature, attachments: [] }
+    return { text: view.text, html: '', signature: view.signature, attachments: [], outside: outsideText(info.block) }
   }
   return null
 }

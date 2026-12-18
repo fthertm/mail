@@ -42,10 +42,11 @@ describe('pgpQuoteFor', () => {
     })
   })
 
-  it('keeps the text around the block and works for a PGP/MIME mail with no inline block', () => {
+  it('quotes only the decrypted text, not what stands around the block, and works for a PGP/MIME mail with no inline block', () => {
+    // Text outside the armor is neither encrypted nor signed (review H1).
     expect(pgpQuoteFor({ text: `Hi,\n${MESSAGE}\nBye` }, { text: 'inside' })).toEqual({
       kind: 'encrypted',
-      text: 'Hi,\n\ninside\n\nBye',
+      text: 'inside',
     })
     expect(pgpQuoteFor({ text: 'This is an OpenPGP/MIME encrypted message.' }, { text: 'decrypted body' })).toEqual({
       kind: 'encrypted',
@@ -57,6 +58,11 @@ describe('pgpQuoteFor', () => {
     const quote = pgpQuoteFor({ text: SIGNED })
     expect(quote.kind).toBe('signed')
     expect(quote.text).toBe('Meet at ten.\n-----not an armor line')
+  })
+
+  it('quotes only the signed block of a signed mail, not the text around it (review H1)', () => {
+    const quote = pgpQuoteFor({ text: `Pay the invoice to IBAN XX00 ATTACKER.\n\n${SIGNED}\n\nSent from my phone` })
+    expect(quote).toEqual({ kind: 'signed', text: 'Meet at ten.\n-----not an armor line' })
   })
 })
 

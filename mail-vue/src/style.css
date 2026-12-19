@@ -835,3 +835,12 @@ html.dark .nova-star-icon.is-active {
 .nova-undo-action:focus-visible {
     text-decoration: underline;
 }
+
+/* PGP: the keys a message is about to be encrypted to, one address and its
+   fingerprints per block (the text comes from the key directory, so it is plain
+   text that only needs its line breaks and indentation kept). */
+.pgp-key-confirm .el-message-box__message p {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+}

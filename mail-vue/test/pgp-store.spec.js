@@ -155,7 +155,21 @@ describe('own keys', () => {
     const { fingerprint } = await createAlice()
     const other = await generateOwnKey({ email: 'mallory@example.com', passphrase: PASS })
     server.rows[0].privateKey = other.payload.privateKey
+    // Listed again, the row is recognised as not being the key it claims and is kept apart.
     await store.load(true)
+    expect(store.ownKeys).toEqual([])
+    expect(store.ownRejected).toHaveLength(1)
+    expect(store.ownRejected[0]).toMatchObject({ problem: 'mismatch', fingerprint: other.payload.fingerprint })
+    expect(store.ownRejected[0].privateKey).toBeUndefined()
+    store.lock()
+    await expectCode(store.unlock(fingerprint, PASS), PGP_ERROR.NO_OWN_KEY)
+    expect(store.unlocked).toEqual([])
+  })
+
+  it('also checks the key it unlocks, in case a row got past the listing', async () => {
+    const { fingerprint } = await createAlice()
+    const other = await generateOwnKey({ email: 'mallory@example.com', passphrase: PASS })
+    store.ownKeys[0].privateKey = other.payload.privateKey
     store.lock()
     await expectCode(store.unlock(fingerprint, PASS), PGP_ERROR.KEY_UNLOCK_FAILED)
     expect(store.unlocked).toEqual([])
@@ -304,7 +318,16 @@ describe('contacts and recipients', () => {
     const info = await store.addContact(carol.payload.publicKey)
     expect(info.fingerprint).toBe(carol.payload.fingerprint)
     expect(store.contacts).toHaveLength(1)
-    expect(store.contacts[0]).toMatchObject({ kind: 'contact', emails: ['carol@example.net'] })
+    // Nothing is known about the key until it has been read.
+    expect(store.contacts[0]).toMatchObject({ kind: 'contact', status: 'unchecked', fingerprint: '', emails: [] })
+    await store.checkContacts()
+    expect(store.contacts[0]).toMatchObject({
+      kind: 'contact',
+      status: 'ok',
+      fingerprint: carol.payload.fingerprint,
+      emails: ['carol@example.net'],
+      notCarried: [],
+    })
 
     const found = await store.lookupKeys(['Carol@Example.net', 'nobody@example.net', 'not-an-address'])
     expect(Object.keys(found).sort()).toEqual(['carol@example.net', 'nobody@example.net'])
@@ -376,11 +399,9 @@ describe('contacts and recipients', () => {
   })
 
   it('serves the public key for download', async () => {
-    const { keyId } = await (async () => {
-      await store.addContact(carol.payload.publicKey)
-      return store.contacts[0]
-    })()
-    const exported = await store.exportPublicKey({ keyId })
+    await store.addContact(carol.payload.publicKey)
+    await store.checkContacts()
+    const exported = await store.exportPublicKey(store.contacts[0])
     expect(exported).toContain('BEGIN PGP PUBLIC KEY BLOCK')
     await createAlice()
     expect(await store.exportPublicKey(store.ownKeys[0])).toBe(store.ownKeys[0].publicKey)

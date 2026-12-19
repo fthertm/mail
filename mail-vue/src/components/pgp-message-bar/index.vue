@@ -33,10 +33,11 @@
       <Icon :icon="signatureLine.icon" width="16" height="16" />
       <span class="pgp-reader-signature-text">{{ signatureLine.text }}</span>
       <span v-if="signatureLine.signedAt" class="pgp-reader-date">{{ signatureLine.signedAt }}</span>
-      <span v-if="signatureLine.keyId" class="pgp-reader-keyid" :title="signatureLine.fingerprint">
-        {{ $t('pgpSigKey', { id: signatureLine.keyId }) }}
-      </span>
       <button v-if="canAddKey" class="pgp-reader-link" type="button" @click="addKeyOpen = true">{{ $t('pgpAddKey') }}</button>
+      <!-- The key that made the signature, in full: it is what the user compares with the fingerprint they verified. -->
+      <span v-if="signatureLine.fingerprint" class="pgp-reader-fingerprint">
+        {{ $t('pgpSigFingerprint', { fingerprint: signatureLine.fingerprint }) }}
+      </span>
     </div>
 
     <div v-if="decrypted && info.kind === 'mime'" class="pgp-reader-note">{{ $t('pgpMimeNote') }}</div>
@@ -51,7 +52,7 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
 import { usePgpStore } from '@/store/pgp.js'
-import { PGP_ERROR, PgpError, SIGNATURE_STATUS, formatFingerprint, shortKeyId } from '@/utils/pgp.js'
+import { PGP_ERROR, PgpError, SIGNATURE_STATUS, formatFingerprint } from '@/utils/pgp.js'
 import { pgpMessageInfo, pgpView } from '@/utils/pgp-reader.js'
 import { isCancelled, pgpErrorMessage } from '@/utils/pgp-ui.js'
 import { formatDateTime } from '@/utils/day.js'
@@ -118,7 +119,6 @@ const signatureLine = computed(() => {
         text: t(partial ? 'pgpSigValidPartial' : 'pgpSigValid', { email }),
         // So a message from long ago that is sent again does not pass for a new one.
         signedAt: signature.created ? t('pgpSigDate', { date: formatDateTime(signature.created) }) : '',
-        keyId: signature.fingerprint ? shortKeyId(signature.fingerprint) : '',
         fingerprint: signature.fingerprint ? formatFingerprint(signature.fingerprint) : '',
       }
     }
@@ -258,7 +258,13 @@ onMounted(() => {
 
 .pgp-reader-signature-text { min-width: 0; overflow-wrap: anywhere; }
 .pgp-reader-date { color: var(--nm-text-muted); font-size: 11px; }
-.pgp-reader-keyid { color: var(--nm-text-muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.pgp-reader-fingerprint {
+  flex: 1 1 100%;
+  color: var(--nm-text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
 
 .pgp-reader-link {
   padding: 2px 8px;

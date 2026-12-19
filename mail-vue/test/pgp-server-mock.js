@@ -5,7 +5,7 @@
 // database could.
 //
 //   vi.mock('@/request/pgp.js', async () => (await import('./pgp-server-mock.js')).api)
-export const server = { rows: [], nextId: 1 }
+export const server = { rows: [], nextId: 1, lookups: [] }
 
 const meta = (row) => ({
   keyId: row.keyId,
@@ -17,7 +17,7 @@ const meta = (row) => ({
 })
 
 /** Forget every stored row. */
-export const resetServer = () => Object.assign(server, { rows: [], nextId: 1 })
+export const resetServer = () => Object.assign(server, { rows: [], nextId: 1, lookups: [] })
 
 /** A row as the database would hold it, for a spec that writes to the table directly. */
 export function rowFor(info, { keyId = server.nextId++, kind = 'contact', emails = info.emails, publicKey = info.publicKey } = {}) {
@@ -28,8 +28,14 @@ export const api = {
   listPgpKeys: async () => server.rows.map(meta),
   listOwnPgpKeys: async () =>
     server.rows.filter((row) => row.kind === 'own').map((row) => ({ ...meta(row), publicKey: row.publicKey, privateKey: row.privateKey })),
-  lookupPgpKeys: async (emails) =>
-    server.rows.filter((row) => row.emails.some((email) => emails.includes(email))).map((row) => ({ ...meta(row), publicKey: row.publicKey })),
+  // `server.lookups` keeps what was asked, one entry per request; a row marked
+  // `hidden` is listed but never comes back from a lookup.
+  lookupPgpKeys: async (emails) => {
+    server.lookups.push(emails)
+    return server.rows
+      .filter((row) => !row.hidden && row.emails.some((email) => emails.includes(email)))
+      .map((row) => ({ ...meta(row), publicKey: row.publicKey }))
+  },
   exportPgpKey: async (keyId) => {
     const row = server.rows.find((candidate) => candidate.keyId === keyId)
     if (!row) throw { code: 404, message: 'Key not found' }

@@ -14,6 +14,7 @@ import {
   describePublicKey,
   encryptBytes,
   encryptText,
+  encryptionVerdict,
   findPgpBlock,
   formatFingerprint,
   generateOwnKey,
@@ -21,6 +22,7 @@ import {
   importPublicKey,
   isKeyEmail,
   loadOpenPgp,
+  readStoredKey,
   selectKeysForMessage,
   shortKeyId,
   signText,
@@ -441,6 +443,52 @@ describe('checkEncryptionKey', () => {
 
     expect(await checkEncryptionKey('garbage')).toEqual({ usable: false, reason: PGP_ERROR.KEY_PARSE })
     expect(await checkEncryptionKey(bob.payload.privateKey)).toEqual({ usable: false, reason: PGP_ERROR.KEY_NOT_PUBLIC })
+  })
+})
+
+describe('readStoredKey', () => {
+  it('reads the fingerprint and the addresses from the key itself, public or private block', async () => {
+    const pub = await readStoredKey(bob.payload.publicKey)
+    expect(pub).toMatchObject({ type: 'public', fingerprint: bob.payload.fingerprint, emails: ['bob@example.org'], canEncrypt: true })
+
+    // The public part of a passphrase-protected private key is readable without the passphrase.
+    const priv = await readStoredKey(bob.payload.privateKey)
+    expect(priv).toMatchObject({ type: 'private', fingerprint: bob.payload.fingerprint, emails: ['bob@example.org'] })
+    expect(priv.publicKey).toContain('BEGIN PGP PUBLIC KEY BLOCK')
+    expect(priv.publicKey).not.toContain('PRIVATE')
+    expect(await readStoredKey(priv.publicKey)).toMatchObject({ type: 'public', fingerprint: bob.payload.fingerprint })
+  })
+
+  it('says nothing about input that is not exactly one readable key', async () => {
+    expect(await readStoredKey('')).toBeNull()
+    expect(await readStoredKey(undefined)).toBeNull()
+    expect(await readStoredKey('garbage')).toBeNull()
+    expect(await readStoredKey('-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nAAAA\n-----END PGP PUBLIC KEY BLOCK-----')).toBeNull()
+    expect(await readStoredKey(`${bob.payload.publicKey}\n${carol.payload.publicKey}`)).toBeNull()
+    expect(await readStoredKey('x'.repeat(1024 * 1024 + 1))).toBeNull()
+  })
+
+  it('still describes a key none of whose user IDs counts any more', async () => {
+    const raw = await rawKey()
+    const stripped = await openpgp.readKey({ armoredKey: raw.publicKey.armor() })
+    stripped.users[0].selfCertifications = []
+    // Importing such a key is refused ...
+    await expectCode(importPublicKey(stripped.armor()), PGP_ERROR.KEY_NO_EMAIL)
+    // ... but it is still a key: it has a fingerprint and no addresses.
+    expect(await readStoredKey(stripped.armor())).toMatchObject({
+      type: 'public',
+      fingerprint: raw.publicKey.getFingerprint().toUpperCase(),
+      emails: [],
+    })
+  })
+})
+
+describe('encryptionVerdict', () => {
+  it('says whether a described key can receive mail, and why not', () => {
+    expect(encryptionVerdict({ canEncrypt: true, revoked: false, expired: false })).toEqual({ usable: true })
+    expect(encryptionVerdict({ canEncrypt: false, revoked: true, expired: true })).toEqual({ usable: false, reason: PGP_ERROR.KEY_REVOKED })
+    expect(encryptionVerdict({ canEncrypt: false, revoked: false, expired: true })).toEqual({ usable: false, reason: PGP_ERROR.KEY_EXPIRED })
+    expect(encryptionVerdict({ canEncrypt: false, revoked: false, expired: false })).toEqual({ usable: false, reason: PGP_ERROR.KEY_NO_ENCRYPTION })
   })
 })
 

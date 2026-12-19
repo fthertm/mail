@@ -50,6 +50,7 @@ export const PGP_ERROR = Object.freeze({
   KEY_NO_EMAIL: 'pgpErrKeyNoEmail',
   KEY_PROTECTION_UNSUPPORTED: 'pgpErrKeyProtection',
   KEY_NO_SECRET: 'pgpErrKeyNoSecret',
+  KEY_MISMATCH: 'pgpErrKeyMismatch',
   KEY_PROTECT_FAILED: 'pgpErrKeyProtectFailed',
   KEY_UNLOCK_FAILED: 'pgpErrKeyUnlockFailed',
   KEY_LOCKED: 'pgpErrKeyLocked',
@@ -445,6 +446,40 @@ export async function describePublicKey(input) {
 }
 
 /**
+ * What a key the Worker stored really is, read from the armor itself.
+ *
+ * The Worker keeps a fingerprint and a list of addresses beside every key, but
+ * it can not read the key, and a faulty or compromised Worker can put anything
+ * in those columns. Whatever the app decides with — which key belongs to an
+ * address, which fingerprint the user is shown and compares out of band — is
+ * therefore taken from here, never from the columns.
+ *
+ * It accepts a public key and a (passphrase-protected) private key: the public
+ * part of a private key can be read without the passphrase. It is lenient on
+ * purpose: a key whose user IDs have all expired still has a fingerprint, still
+ * verifies old signatures and still decrypts old mail, so that is no error. The
+ * addresses are those of the user IDs whose self-certification is valid now.
+ *
+ * @param {string} armored one armored key block
+ * @returns {Promise<(object & { type: 'public' | 'private' }) | null>} the facts
+ *   of `describeKey` (`fingerprint`, `emails`, `publicKey`, `canEncrypt`,
+ *   `revoked`, `expired`, …) and the kind of block, or `null` when the input is
+ *   not exactly one readable key
+ * @throws {PgpError} `LOAD_FAILED` when OpenPGP.js itself can not be loaded —
+ *   that says nothing about the key
+ */
+export async function readStoredKey(armored) {
+  const openpgp = await loadOpenPgp()
+  try {
+    const { type } = extractKeyBlock(armored)
+    const key = await readSingleKey(openpgp, armored, type)
+    return { ...(await describeKey(key)), type }
+  } catch {
+    return null
+  }
+}
+
+/**
  * Validate a correspondent's key for the contact directory.
  *
  * A private key is refused (it would be pasted by mistake and must never reach
@@ -707,14 +742,23 @@ async function assertSigningKey(signingKey) {
 export async function checkEncryptionKey(armoredPublicKey) {
   try {
     const info = await describePublicKey(armoredPublicKey)
-    if (info.canEncrypt) return { usable: true, info }
-    return {
-      usable: false,
-      info,
-      reason: info.revoked ? PGP_ERROR.KEY_REVOKED : info.expired ? PGP_ERROR.KEY_EXPIRED : PGP_ERROR.KEY_NO_ENCRYPTION,
-    }
+    return { ...encryptionVerdict(info), info }
   } catch (error) {
     return { usable: false, reason: error instanceof PgpError ? error.code : PGP_ERROR.KEY_PARSE }
+  }
+}
+
+/**
+ * Whether a described key can receive encrypted mail, and if not, why.
+ * @param {{ canEncrypt: boolean, revoked: boolean, expired: boolean }} info the
+ *   facts of `describeKey` / `readStoredKey`
+ * @returns {{ usable: boolean, reason?: string }} `reason` is a PGP_ERROR code
+ */
+export function encryptionVerdict(info) {
+  if (info.canEncrypt) return { usable: true }
+  return {
+    usable: false,
+    reason: info.revoked ? PGP_ERROR.KEY_REVOKED : info.expired ? PGP_ERROR.KEY_EXPIRED : PGP_ERROR.KEY_NO_ENCRYPTION,
   }
 }
 

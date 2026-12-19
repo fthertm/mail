@@ -16,10 +16,14 @@ import { PGP_LIMITS } from '../const/pgp-limits';
  *    The Worker cannot check that the private block really is encrypted (that
  *    needs a full OpenPGP parser), so the client refuses to upload a decrypted
  *    key and this service only validates shape and size.
- *  - `fingerprint` and `emails` are client-asserted metadata used for lookup
- *    and for listing. The client re-derives both from the armored key before it
- *    relies on them, so a wrong value here can only misdirect a lookup — it can
- *    never change what a key does.
+ *  - `fingerprint` and `emails` are client-asserted metadata. This service only
+ *    uses them to find rows (lookup, listing, conflicts) and does not check them
+ *    against the armored key — that needs a full OpenPGP parser. The browser
+ *    therefore reads both from the key itself and acts on nothing else
+ *    (`store/pgp.js` in mail-vue: `load`, `lookupDetailed`, `checkContacts`), so
+ *    a wrong value here can only misdirect a lookup or show up as a warning.
+ *    Anything that reads these columns without reading the key would trust the
+ *    database.
  *  - Every query is scoped by `user_id`; there is no route that reads another
  *    user's key.
  */

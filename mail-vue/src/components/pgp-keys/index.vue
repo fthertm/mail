@@ -74,7 +74,24 @@
             </el-dropdown>
           </span>
         </div>
-        <div v-if="store.loaded && !store.ownKeys.length" class="pgp-empty">
+        <!-- Rows whose private key is not the key they claim to be: shown so they can be deleted, never used. -->
+        <div v-for="key in store.ownRejected" :key="`rejected-${key.keyId}`" class="settings-row pgp-row">
+          <span class="pgp-leading is-danger"><Icon icon="solar:danger-triangle-linear" width="20" height="20" /></span>
+          <div class="pgp-copy">
+            <span class="settings-row-title pgp-title" :title="key.emails.join(', ')">{{ key.emails.join(', ') || $t('pgpKey') }}</span>
+            <small v-if="key.fingerprint" class="pgp-fingerprint" :title="$t('pgpFingerprint')">{{ formatFingerprint(key.fingerprint) }}</small>
+            <small class="pgp-problem">{{ $t(PROBLEM_TEXT[key.problem]) }}</small>
+          </div>
+          <span class="pgp-badge is-danger">{{ $t('pgpKeyNotUsed') }}</span>
+          <span class="pgp-actions">
+            <el-tooltip :content="$t('delete')" placement="top">
+              <button class="nova-icon-button pgp-action" type="button" :aria-label="$t('delete')" @click="removeOwn(key)">
+                <Icon icon="solar:trash-bin-minimalistic-linear" width="18" height="18" />
+              </button>
+            </el-tooltip>
+          </span>
+        </div>
+        <div v-if="store.loaded && !store.ownKeys.length && !store.ownRejected.length" class="pgp-empty">
           <el-empty :description="$t('pgpNoOwnKeys')" />
         </div>
       </div>
@@ -95,15 +112,22 @@
       </button>
 
       <div class="settings-panel">
+        <!-- What a contact row shows is what its key says, read in the browser (`checkContacts`), not what the server lists. -->
         <div v-for="key in store.contacts" :key="key.keyId" class="settings-row pgp-row">
-          <span class="pgp-leading"><Icon icon="solar:key-linear" width="20" height="20" /></span>
+          <span class="pgp-leading" :class="{ 'is-danger': isProblem(key) }">
+            <Icon :icon="isProblem(key) ? 'solar:danger-triangle-linear' : 'solar:key-linear'" width="20" height="20" />
+          </span>
           <div class="pgp-copy">
-            <span class="settings-row-title pgp-title" :title="key.emails.join(', ')">{{ key.emails.join(', ') }}</span>
-            <small class="pgp-fingerprint" :title="$t('pgpFingerprint')">{{ formatFingerprint(key.fingerprint) }}</small>
+            <span class="settings-row-title pgp-title" :title="key.emails.join(', ')">{{ key.emails.join(', ') || '—' }}</span>
+            <small v-if="key.status === 'unchecked'">{{ $t('pgpKeyChecking') }}</small>
+            <small v-else-if="key.fingerprint" class="pgp-fingerprint" :title="$t('pgpFingerprint')">{{ formatFingerprint(key.fingerprint) }}</small>
+            <small v-if="PROBLEM_TEXT[key.status]" class="pgp-problem">{{ $t(PROBLEM_TEXT[key.status]) }}</small>
+            <small v-else-if="key.notCarried.length" class="pgp-problem">{{ $t('pgpKeyNotCarried', { emails: key.notCarried.join(', ') }) }}</small>
             <small>{{ $t('pgpAddedOn', { date: formatDateTime(key.createTime) }) }}</small>
           </div>
+          <span v-if="isProblem(key)" class="pgp-badge is-danger">{{ $t('pgpKeyNotUsed') }}</span>
           <span class="pgp-actions">
-            <el-tooltip :content="$t('pgpCopyFingerprint')" placement="top">
+            <el-tooltip v-if="key.status === 'ok'" :content="$t('pgpCopyFingerprint')" placement="top">
               <button class="nova-icon-button pgp-action pgp-copy-action" type="button" :aria-label="$t('pgpCopyFingerprint')" @click="copyFingerprint(key)">
                 <Icon icon="solar:copy-linear" width="18" height="18" />
               </button>
@@ -114,9 +138,11 @@
               </button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item @click="copyFingerprint(key)">{{ $t('pgpCopyFingerprint') }}</el-dropdown-item>
-                  <el-dropdown-item @click="exportPublicKey(key)">{{ $t('pgpExportPublicKey') }}</el-dropdown-item>
-                  <el-dropdown-item divided @click="removeContact(key)">{{ $t('delete') }}</el-dropdown-item>
+                  <template v-if="key.status === 'ok'">
+                    <el-dropdown-item @click="copyFingerprint(key)">{{ $t('pgpCopyFingerprint') }}</el-dropdown-item>
+                    <el-dropdown-item @click="exportPublicKey(key)">{{ $t('pgpExportPublicKey') }}</el-dropdown-item>
+                  </template>
+                  <el-dropdown-item :divided="key.status === 'ok'" @click="removeContact(key)">{{ $t('delete') }}</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
@@ -155,6 +181,14 @@ defineOptions({ name: 'PgpKeys' })
 const { t } = useI18n()
 const store = usePgpStore()
 
+// What is wrong with a row the store would not use, by the status it reports.
+const PROBLEM_TEXT = {
+  mismatch: 'pgpKeyProblemMismatch',
+  unreadable: 'pgpKeyProblemUnreadable',
+  missing: 'pgpKeyProblemMissing',
+}
+const isProblem = (key) => key.status in PROBLEM_TEXT
+
 const loadError = ref('')
 const createOpen = ref(false)
 const importOpen = ref(false)
@@ -174,6 +208,18 @@ async function load() {
 }
 
 onMounted(load)
+
+// The key behind each contact row is read in the browser before the row shows
+// its fingerprint and addresses. Every reload of the list starts that again.
+async function checkContacts() {
+  try {
+    await store.checkContacts()
+  } catch (error) {
+    loadError.value = pgpErrorMessage(error, t)
+  }
+}
+
+watch(() => store.contacts, checkContacts)
 
 watch(
   () => store.ownKeys,
@@ -322,6 +368,7 @@ const removeContact = (key) => remove(key, t('pgpDeleteContactConfirm', { emails
 .pgp-row { align-items: center; }
 .pgp-leading { @include nova-settings-list-icon; }
 .pgp-leading.is-unlocked { color: var(--nm-accent); }
+.pgp-leading.is-danger { color: var(--el-color-danger); }
 
 .pgp-copy {
   display: grid;
@@ -332,6 +379,7 @@ const removeContact = (key) => remove(key, t('pgpDeleteContactConfirm', { emails
   small { color: var(--nm-text-muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
 }
 .pgp-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pgp-copy small.pgp-problem { color: var(--el-color-danger); }
 .pgp-fingerprint {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   letter-spacing: 0.02em;

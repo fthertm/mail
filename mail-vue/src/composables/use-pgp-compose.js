@@ -2,7 +2,9 @@ import { computed, ref, toRaw, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { usePgpStore } from '@/store/pgp.js'
+import { formatDateTime } from '@/utils/day.js'
 import { hasInlineImages, htmlToMailText } from '@/utils/mail-text.js'
+import { formatFingerprint } from '@/utils/pgp.js'
 import { pgpInputDigest, preparePgpMessage } from '@/utils/pgp-compose.js'
 import { quotesDecryptedText } from '@/utils/pgp-reply.js'
 import { isCancelled, pgpErrorMessage } from '@/utils/pgp-ui.js'
@@ -105,6 +107,30 @@ export function usePgpCompose(form) {
   }
 
   /**
+   * An address with more than one public key: list the keys and ask, because the
+   * message goes to all of them (see `preparePgpMessage`). Plain text on purpose:
+   * the addresses and the dates come from the directory.
+   */
+  async function confirmRecipientKeys(ambiguous) {
+    const lines = ambiguous.flatMap(({ email, keys }) => [
+      '',
+      email,
+      ...keys.map((key) => `  ${formatFingerprint(key.fingerprint)} · ${t('pgpAddedOn', { date: formatDateTime(key.createTime) })}`),
+    ])
+    try {
+      await ElMessageBox.confirm([t('pgpMultiKeysIntro'), ...lines].join('\n'), t('warning'), {
+        type: 'warning',
+        confirmButtonText: t('send'),
+        cancelButtonText: t('cancel'),
+        customClass: 'pgp-key-confirm',
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
    * Encrypt and/or sign the message as composed.
    *
    * @returns {Promise<{ text: string, content: string, attachments: object[] } | null>}
@@ -141,7 +167,7 @@ export function usePgpCompose(form) {
       const digest = await pgpInputDigest(input)
       if (prepared?.digest === digest) return prepared.request
 
-      const result = await preparePgpMessage({ ...input, store })
+      const result = await preparePgpMessage({ ...input, store, confirmKeys: confirmRecipientKeys })
       const request = { text: result.text, content: '', attachments: result.attachments }
       prepared = { digest, request }
       return request

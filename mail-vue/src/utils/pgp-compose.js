@@ -12,6 +12,8 @@
  *  - No partial encryption. If any recipient has no usable key, nothing is sent.
  *    A mail that silently leaves one reader out (or goes to them in the clear)
  *    is worse than one that does not go at all.
+ *  - An address with more than one usable key gets all of them, but only after
+ *    the user has seen the keys (`confirmKeys`).
  *  - The sender is always among the recipients, so the copy kept in Sent can be
  *    read; Bcc recipients are added with hidden key IDs.
  *  - Signing happens inside the encryption (the signature is not visible to
@@ -92,11 +94,16 @@ function ownKeysForSender(store, fromEmail) {
  * @param {Array<{ content: string, filename: string, size: number, contentType: string }>} [options.attachments]
  *   base64 attachments as the composer holds them
  * @param {object} options.store the PGP store (`usePgpStore()`)
+ * @param {(ambiguous: Array<{ email: string, keys: Array<{ fingerprint: string, createTime: string }> }>) => Promise<boolean>} [options.confirmKeys]
+ *   asked once for the recipients that have more than one usable key, before
+ *   anything is encrypted: the message goes to every one of those keys, so each
+ *   key's holder can read it. It resolves `false` to stop. Without it, such a
+ *   message is not prepared at all.
  * @returns {Promise<{ text: string, attachments: object[], encrypted: boolean, signed: boolean, recipientKeys: string[] }>}
  *   `recipientKeys` are the public keys the message was encrypted to (empty when
  *   it was only signed); callers use them to recognise an unchanged re-send.
- * @throws {PgpError} `CANCELLED` when the user dismisses the passphrase prompt,
- *   otherwise a code from PGP_ERROR
+ * @throws {PgpError} `CANCELLED` when the user dismisses the passphrase prompt
+ *   or declines the keys, otherwise a code from PGP_ERROR
  */
 export async function preparePgpMessage({
   encrypt,
@@ -108,6 +115,7 @@ export async function preparePgpMessage({
   text,
   attachments = [],
   store,
+  confirmKeys = null,
 }) {
   if (!encrypt && !sign) throw new Error('preparePgpMessage needs encrypt and/or sign')
   if (!String(text ?? '').trim()) throw new PgpError(PGP_ERROR.EMPTY_TEXT)
@@ -123,6 +131,7 @@ export async function preparePgpMessage({
     const status = await store.recipientStatus(wanted)
     const problems = recipientProblems(status, wanted)
     if (problems.length) throw new PgpError(PGP_ERROR.RECIPIENTS_NOT_READY, { detail: { problems } })
+    await confirmAmbiguousKeys({ wanted, status, store, confirmKeys })
     recipientKeys = wanted.flatMap((email) => status[email].keys)
   }
 
@@ -171,6 +180,27 @@ export async function preparePgpMessage({
 
 function assertBodySize(text) {
   if (new TextEncoder().encode(text).length > PGP_MAX_BODY_BYTES) throw new PgpError(PGP_ERROR.BODY_TOO_LARGE)
+}
+
+/**
+ * An address with several usable keys gets all of them. That is right for
+ * someone who has an old and a new key, and it is also what a key slipped into
+ * the directory under their address looks like — so the user is shown the keys
+ * and decides before anything is encrypted. The answer is remembered for the
+ * session, for exactly that set of keys: a key added later asks again.
+ */
+async function confirmAmbiguousKeys({ wanted, status, store, confirmKeys }) {
+  const ambiguous = wanted
+    .map((email) => ({ email, keys: status[email].candidates || [] }))
+    .filter(({ email, keys }) => keys.length > 1 && !store.isKeySetConfirmed(email, keys.map((key) => key.fingerprint)))
+  if (!ambiguous.length) return
+  if (!confirmKeys || !(await confirmKeys(ambiguous))) throw new PgpError(PGP_ERROR.CANCELLED)
+  for (const { email, keys } of ambiguous) {
+    store.rememberKeySet(
+      email,
+      keys.map((key) => key.fingerprint),
+    )
+  }
 }
 
 async function sha256Hex(text) {

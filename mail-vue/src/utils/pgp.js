@@ -37,6 +37,17 @@ const MAX_KEY_INPUT_CHARS = 1024 * 1024
 // to survive a signature (see `wrapLongLines`).
 const MAX_SIGNED_LINE_OCTETS = 900
 
+// A message of a few KB can be built to expand to gigabytes (compression), and
+// the reader pays for it in memory and time. OpenPGP.js stops as soon as the
+// *decompressed* data passes the limit it is given:
+//  - text: a mail body. The composer sends at most 1 MiB (`PGP_MAX_BODY_BYTES`).
+//  - file: an encrypted attachment, or the encrypted part of a PGP/MIME mail (a
+//    MIME entity that holds the attachments). The Worker takes at most 25 MiB for
+//    a whole mail (`MAIL_LIMITS.MAX_RAW_INBOUND_BYTES`); the limit leaves room for
+//    a sender whose own compression saved a lot.
+export const PGP_MAX_TEXT_BYTES = 8 * 1024 * 1024
+export const PGP_MAX_FILE_BYTES = 64 * 1024 * 1024
+
 export const PGP_ERROR = Object.freeze({
   LOAD_FAILED: 'pgpErrLoadFailed',
   KEY_PARSE: 'pgpErrKeyParse',
@@ -67,6 +78,7 @@ export const PGP_ERROR = Object.freeze({
   NOT_FOR_YOU: 'pgpErrNotForYou',
   DECRYPT_FAILED: 'pgpErrDecryptFailed',
   MESSAGE_DAMAGED: 'pgpErrMessageDamaged',
+  MESSAGE_TOO_LARGE: 'pgpErrMessageTooLarge',
   NO_OWN_KEY: 'pgpErrNoOwnKey',
   NO_SENDER_KEY: 'pgpErrNoSenderKey',
   RECIPIENTS_NOT_READY: 'pgpErrRecipientsNotReady',
@@ -896,8 +908,17 @@ async function summarizeSignatures(signatures, verificationKeys) {
   return summary
 }
 
+// How much a message may expand to: a mail body is text, everything opened as
+// bytes (an attachment, a PGP/MIME part) is a file.
+const decompressionLimit = (binary) => (binary ? PGP_MAX_FILE_BYTES : PGP_MAX_TEXT_BYTES)
+// What OpenPGP.js throws once the decompressed data passes `maxDecompressedMessageSize`.
+const isSizeLimitError = (cause) => /Maximum decompressed message size exceeded/i.test(String(cause?.message || cause))
+
 function classifyDecryptError(cause) {
   const reason = String(cause?.message || cause)
+  if (isSizeLimitError(cause)) {
+    return new PgpError(PGP_ERROR.MESSAGE_TOO_LARGE, { cause })
+  }
   if (/No decryption key packets found|Session key decryption failed/i.test(reason)) {
     return new PgpError(PGP_ERROR.NOT_FOR_YOU, { cause })
   }
@@ -908,28 +929,33 @@ function classifyDecryptError(cause) {
 }
 
 // Inline mail carries armor (text); an encrypted attachment (`.pgp`) is raw bytes.
-async function readArmoredMessage(openpgp, input) {
+// A message that is only compressed (not encrypted) is unpacked right here, while
+// it is read, without any key: so reading has the same limit as decrypting.
+async function readArmoredMessage(openpgp, input, maxBytes) {
+  const config = { maxDecompressedMessageSize: maxBytes }
   try {
     return input instanceof Uint8Array
-      ? await openpgp.readMessage({ binaryMessage: input })
-      : await openpgp.readMessage({ armoredMessage: String(input ?? '') })
+      ? await openpgp.readMessage({ binaryMessage: input, config })
+      : await openpgp.readMessage({ armoredMessage: String(input ?? ''), config })
   } catch (cause) {
-    throw new PgpError(PGP_ERROR.MESSAGE_PARSE, { cause })
+    throw new PgpError(isSizeLimitError(cause) ? PGP_ERROR.MESSAGE_TOO_LARGE : PGP_ERROR.MESSAGE_PARSE, { cause })
   }
 }
 
 /**
  * Which of the candidate keys could open `armored`.
  *
- * @param {string} armored an encrypted message
+ * @param {string|Uint8Array} armored an encrypted message
  * @param {Array<{ id: unknown, publicKey: string }>} candidates
+ * @param {{ binary?: boolean }} [options] `binary`: it will be opened as a file
+ *   (see `decryptMessage`), which sets how much it may expand to
  * @returns {Promise<unknown[]>} the `id`s of the keys the message is addressed
  *   to. A message with hidden recipients (Bcc) matches every candidate, since
  *   there is no way to tell which one it is for without trying.
  */
-export async function selectKeysForMessage(armored, candidates) {
+export async function selectKeysForMessage(armored, candidates, { binary = false } = {}) {
   const openpgp = await loadOpenPgp()
-  const message = await readArmoredMessage(openpgp, armored)
+  const message = await readArmoredMessage(openpgp, armored, decompressionLimit(binary))
   const keyIds = message.getEncryptionKeyIDs()
   const matches = []
   for (const candidate of candidates || []) {
@@ -954,7 +980,8 @@ export async function selectKeysForMessage(armored, candidates) {
  * @param {Array<string|object>} [options.verificationKeys] public keys of the
  *   expected signer (armored or key objects)
  * @param {boolean} [options.binary] return bytes instead of text (PGP/MIME,
- *   attachments)
+ *   attachments). The message may then expand to `PGP_MAX_FILE_BYTES`, as text
+ *   only to `PGP_MAX_TEXT_BYTES`; past that it fails with `MESSAGE_TOO_LARGE`.
  * @returns {Promise<{ data: string|Uint8Array, filename: string, signature: object }>}
  */
 export async function decryptMessage({ armored, privateKeys, verificationKeys = [], binary = false }) {
@@ -962,7 +989,8 @@ export async function decryptMessage({ armored, privateKeys, verificationKeys = 
   const keys = (privateKeys || []).filter((key) => key?.isDecrypted?.())
   if (!keys.length) throw new PgpError(PGP_ERROR.KEY_LOCKED)
 
-  const message = await readArmoredMessage(openpgp, armored)
+  const maxBytes = decompressionLimit(binary)
+  const message = await readArmoredMessage(openpgp, armored, maxBytes)
   const verifiers = await parseVerificationKeys(openpgp, verificationKeys)
   let result
   try {
@@ -971,6 +999,7 @@ export async function decryptMessage({ armored, privateKeys, verificationKeys = 
       decryptionKeys: keys,
       verificationKeys: verifiers,
       format: binary ? 'binary' : 'utf8',
+      config: { maxDecompressedMessageSize: maxBytes },
     })
   } catch (cause) {
     throw classifyDecryptError(cause)

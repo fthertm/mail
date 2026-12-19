@@ -756,6 +756,7 @@ const en = {
     pgpErrNotForYou: 'This message is not encrypted for any of your keys.',
     pgpErrDecryptFailed: 'The message could not be decrypted.',
     pgpErrMessageDamaged: 'The message is damaged, or it was changed after it was encrypted.',
+    pgpErrMessageTooLarge: 'This message expands to far more data than a mail can carry, so it was not opened.',
     pgpErrNoOwnKey: 'You do not have a PGP key yet. Create or import one in Settings.',
     pgpErrCancelled: 'Cancelled.',
     pgpErrServerConflict: 'The key could not be saved. You reached the limit, or this key is already stored as a different kind.',

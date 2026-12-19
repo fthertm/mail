@@ -573,6 +573,47 @@ describe('reading messages', () => {
     expect(store.plaintext).toEqual({})
   })
 
+  // Review M5: what a small mail may expand to depends on what is being opened.
+  describe('decompression limits', () => {
+    const MIB = 1024 * 1024
+    async function compressedTo(alice, { size, text = false, armor = true }) {
+      const encryptionKeys = await openpgp.readKey({ armoredKey: alice.publicKey })
+      const message = await openpgp.createMessage(text ? { text: 'A'.repeat(size) } : { binary: new Uint8Array(size).fill(65) })
+      return openpgp.encrypt({
+        message,
+        encryptionKeys,
+        format: armor ? 'armored' : 'binary',
+        config: { preferredCompressionAlgorithm: openpgp.enums.compression.zlib },
+      })
+    }
+
+    it('refuses a mail body that expands to far more than a body, and keeps nothing', async () => {
+      const alice = await aliceAndCarol()
+      const armored = await compressedTo(alice, { size: 12 * MIB, text: true })
+      expect(armored.length).toBeLessThan(100_000)
+
+      await expectCode(store.decryptInline({ emailId: 1, armored, senderEmail: 'carol@example.net' }), PGP_ERROR.MESSAGE_TOO_LARGE)
+      expect(store.plaintext).toEqual({})
+    }, 30_000)
+
+    it('opens an attachment of a size a mail body could not have', async () => {
+      // The same 12 MiB that is too much for a body is an ordinary attachment.
+      const alice = await aliceAndCarol()
+      const encrypted = await compressedTo(alice, { size: 12 * MIB, armor: false })
+
+      const file = await store.decryptAttachment({ bytes: encrypted, senderEmail: 'carol@example.net' })
+      expect(file.data.length).toBe(12 * MIB)
+    }, 30_000)
+
+    it('refuses an attachment that expands past the file limit', async () => {
+      const alice = await aliceAndCarol()
+      const encrypted = await compressedTo(alice, { size: 80 * MIB, armor: false })
+      expect(encrypted.length).toBeLessThan(200_000)
+
+      await expectCode(store.decryptAttachment({ bytes: encrypted, senderEmail: 'carol@example.net' }), PGP_ERROR.MESSAGE_TOO_LARGE)
+    }, 60_000)
+  })
+
   it('remembers the verified text of a clear-signed mail, and keeps it when locking', async () => {
     await aliceAndCarol()
     const armored = await signText({ text: 'signed only', signingKey: carol.unlocked })

@@ -5,7 +5,9 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
   PGP_ERROR,
+  PGP_MAX_FILE_BYTES,
   PGP_MAX_KEY_EMAILS,
+  PGP_MAX_TEXT_BYTES,
   PgpError,
   SIGNATURE_STATUS,
   changeKeyPassphrase,
@@ -31,6 +33,7 @@ import {
   wipeUnlockedKey,
   wrapLongLines,
 } from '@/utils/pgp.js'
+import { PGP_MAX_BODY_BYTES } from '@/utils/pgp-compose.js'
 
 const PASS = 'correct horse battery'
 
@@ -630,6 +633,97 @@ describe('encrypting and decrypting', () => {
     expect(received.filename).toBe('report.pdf')
     expect(Buffer.from(received.data).equals(Buffer.from(data))).toBe(true)
     expect(received.signature.status).toBe(SIGNATURE_STATUS.VALID)
+  })
+})
+
+// Review M5: ciphertext of a few KB can expand to gigabytes, and the reader pays for it.
+describe('decompression limits', () => {
+  const MIB = 1024 * 1024
+
+  // What a hostile sender can make. The app never compresses what it sends, so this
+  // goes straight to OpenPGP.js with zlib turned on.
+  async function compressedFor(recipient, { size, text = false, armor = true }) {
+    const encryptionKeys = await openpgp.readKey({ armoredKey: recipient.payload.publicKey })
+    const message = await openpgp.createMessage(text ? { text: 'A'.repeat(size) } : { binary: new Uint8Array(size).fill(65) })
+    return openpgp.encrypt({
+      message,
+      encryptionKeys,
+      format: armor ? 'armored' : 'binary',
+      config: { preferredCompressionAlgorithm: openpgp.enums.compression.zlib },
+    })
+  }
+
+  it('refuses a mail body that expands to far more than a mail body', async () => {
+    const armored = await compressedFor(bob, { size: 12 * MIB, text: true })
+    // A small mail: the whole point of the attack.
+    expect(armored.length).toBeLessThan(100_000)
+    await expectCode(decryptMessage({ armored, privateKeys: [bob.unlocked] }), PGP_ERROR.MESSAGE_TOO_LARGE)
+  }, 30_000)
+
+  it('still decrypts a long compressed text', async () => {
+    const armored = await compressedFor(bob, { size: 7 * MIB, text: true })
+    const received = await decryptMessage({ armored, privateKeys: [bob.unlocked] })
+    expect(received.data).toBe('A'.repeat(7 * MIB))
+  }, 30_000)
+
+  it('refuses an attachment that expands past the file limit', async () => {
+    const encrypted = await compressedFor(bob, { size: 80 * MIB, armor: false })
+    expect(encrypted.length).toBeLessThan(200_000)
+    await expectCode(decryptMessage({ armored: encrypted, privateKeys: [bob.unlocked], binary: true }), PGP_ERROR.MESSAGE_TOO_LARGE)
+  }, 60_000)
+
+  it('applies the same limit to the encrypted part of a PGP/MIME mail', async () => {
+    // Armored text like a mail body, but read as bytes: it is a whole MIME entity.
+    const armored = await compressedFor(bob, { size: 80 * MIB })
+    await expectCode(decryptMessage({ armored, privateKeys: [bob.unlocked], binary: true }), PGP_ERROR.MESSAGE_TOO_LARGE)
+  }, 60_000)
+
+  it('still decrypts the largest attachment a mail can carry', async () => {
+    // The Worker accepts up to 25 MiB for a whole mail (MAIL_LIMITS in mail-worker).
+    const block = new Uint8Array(65_536).map((_, index) => (index * 31 + 7) % 251)
+    const data = new Uint8Array(25 * MIB)
+    for (let at = 0; at < data.length; at += block.length) data.set(block, at)
+    const encrypted = await encryptBytes({ data, filename: 'big.bin', publicKeys: [bob.payload.publicKey] })
+
+    const received = await decryptMessage({ armored: encrypted, privateKeys: [bob.unlocked], binary: true })
+    expect(received.filename).toBe('big.bin')
+    expect(Buffer.from(received.data).equals(Buffer.from(data))).toBe(true)
+  }, 60_000)
+
+  it('still decrypts a compressed file whose sender\'s compression saved a lot', async () => {
+    const encrypted = await compressedFor(bob, { size: 40 * MIB, armor: false })
+    const received = await decryptMessage({ armored: encrypted, privateKeys: [bob.unlocked], binary: true })
+    expect(received.data.length).toBe(40 * MIB)
+  }, 60_000)
+
+  // OpenPGP.js hands back lazily filled streams of chunks; read one to the end.
+  async function readAll(value) {
+    if (typeof value === 'string' || value instanceof Uint8Array) return value
+    const reader = value.getReader()
+    const chunks = []
+    for (let part = await reader.read(); !part.done; part = await reader.read()) chunks.push(part.value)
+    return typeof chunks[0] === 'string' ? chunks.join('') : Buffer.concat(chunks)
+  }
+
+  it('refuses to expand a message that is only compressed, before any key is looked at', async () => {
+    // No encryption at all: OpenPGP.js unpacks this while it reads the message.
+    const literal = await openpgp.createMessage({ binary: new Uint8Array(12 * MIB).fill(65) })
+    const bytes = await readAll(literal.compress(openpgp.enums.compression.zlib).write())
+    const armored = await readAll(openpgp.armor(openpgp.enums.armor.message, bytes))
+    expect(armored.length).toBeGreaterThan(1000)
+    expect(armored.length).toBeLessThan(100_000)
+
+    const candidates = [{ id: 'bob', publicKey: bob.payload.publicKey }]
+    await expectCode(selectKeysForMessage(armored, candidates), PGP_ERROR.MESSAGE_TOO_LARGE)
+    await expectCode(decryptMessage({ armored, privateKeys: [bob.unlocked] }), PGP_ERROR.MESSAGE_TOO_LARGE)
+    // The limit follows what is being opened: 12 MiB is fine for a file, and then it is just not for anyone's key.
+    expect(await selectKeysForMessage(armored, candidates, { binary: true })).toEqual([])
+  }, 30_000)
+
+  it('leaves room for everything the app itself can send and receive', () => {
+    expect(PGP_MAX_TEXT_BYTES).toBeGreaterThan(PGP_MAX_BODY_BYTES)
+    expect(PGP_MAX_FILE_BYTES).toBeGreaterThanOrEqual(25 * MIB)
+    expect(PGP_MAX_FILE_BYTES).toBeGreaterThan(PGP_MAX_TEXT_BYTES)
   })
 })
 

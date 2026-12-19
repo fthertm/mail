@@ -645,6 +645,7 @@ export const usePgpStore = defineStore('pgp', {
       const addressed = await selectKeysForMessage(
         input,
         this.ownKeys.map((key) => ({ id: key.fingerprint, publicKey: key.publicKey })),
+        { binary },
       )
       if (!addressed.length) throw new PgpError(PGP_ERROR.NOT_FOR_YOU)
 

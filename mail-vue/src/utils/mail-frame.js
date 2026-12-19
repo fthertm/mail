@@ -90,14 +90,17 @@ function escapeAttribute(value) {
 }
 
 /** `'self'`-free CSP: no network, no forms, no frames, no plugins. */
-function buildCsp(nonce) {
+function buildCsp(nonce, allowImages) {
   const scriptPolicy = MAIL_FRAME_SCRIPTS && nonce ? `'nonce-${nonce}'` : "'none'"
 
   return [
     "default-src 'none'",
-    // Remote images are only ever present after the reader opted in; while they
-    // are blocked the `src` attribute has been removed, so nothing is fetched.
-    'img-src data: blob: https: http:',
+    // The sanitizer parks remote images until the reader asks for them, but a
+    // browser reads markup more loosely than a filter does (`/\host`, `http:host`,
+    // a tab inside the scheme, a CSS escape like `u\72l(`, `image-set()` all got
+    // past it). This is what actually keeps them off the network: only a document
+    // built after "Show images" may fetch one.
+    allowImages ? 'img-src data: blob: https: http:' : 'img-src data: blob:',
     'media-src data: blob:',
     'font-src data:',
     "style-src 'unsafe-inline'",
@@ -344,7 +347,7 @@ export function buildMailFrameDocument({
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="${escapeAttribute(buildCsp(frameNonce))}">
+<meta http-equiv="Content-Security-Policy" content="${escapeAttribute(buildCsp(frameNonce, allowImages))}">
 <title>${escapeAttribute(title)}</title>
 <style>${buildFrameStyle(theme, background)}</style>
 </head>

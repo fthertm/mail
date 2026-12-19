@@ -36,6 +36,68 @@ function build(html, options = {}) {
   return buildMailFrameDocument({ html, ...options })
 }
 
+// Review M4: the sanitizer is a filter on markup, and a browser reads markup more
+// loosely than a filter does. In real Chromium these loaded a remote image with
+// "Images off"; the frame's CSP is what has to hold.
+describe('remote images and the frame CSP', () => {
+  const T = 'http://tracker.test'
+  const box = 'width:20px;height:20px'
+  const held = {
+    'plain http img': `<img src="${T}/control-plain.png">`,
+    '//host img': '<img src="//tracker.test/control-protocol-relative.png">',
+    'css url()': `<div style="background:url(${T}/control-css.png);${box}">x</div>`,
+  }
+  const bypasses = {
+    'img /\\host': '<img src="/\\tracker.test/slash-backslash.png">',
+    'img \\\\host': '<img src="\\\\tracker.test/backslashes.png">',
+    'img http:host': '<img src="http:tracker.test/no-slashes.png">',
+    'img tab inside scheme': '<img src="ht&#9;tp://tracker.test/tab.png">',
+    'css escaped url()': `<div style="background:u\\72l(${T}/css-escape.png);${box}">x</div>`,
+    'css image-set()': `<div style="background:image-set('${T}/image-set.png' 1x);${box}">x</div>`,
+    '<style> escaped url()': `<style>.z{background:u\\72l(${T}/stylesheet.png)}</style><div class="z" style="${box}">x</div>`,
+  }
+
+  const policyOf = (document) => document.match(/http-equiv="Content-Security-Policy" content="([^"]*)"/)[1]
+  const directiveOf = (document, name) => policyOf(document).split('; ').find((part) => part.startsWith(`${name} `))
+
+  it('lets the frame fetch only inline images while the reader has not allowed remote ones', () => {
+    expect(directiveOf(build('<p>x</p>').document, 'img-src')).toBe('img-src data: blob:')
+    expect(directiveOf(build('<p>x</p>', { allowImages: false }).document, 'img-src')).toBe('img-src data: blob:')
+  })
+
+  it('widens it to remote images only in the document built after "Show images"', () => {
+    expect(directiveOf(build('<p>x</p>', { allowImages: true }).document, 'img-src')).toBe('img-src data: blob: https: http:')
+  })
+
+  it.each(Object.entries({ ...held, ...bypasses }))('names no remote source for %s', (_name, html) => {
+    const { document } = build(html)
+    const policy = policyOf(document)
+
+    // Whatever the sanitizer let into the markup, the browser has nothing to fetch it with.
+    expect(policy).not.toMatch(/https?:|\*/)
+    expect(directiveOf(document, 'img-src')).toBe('img-src data: blob:')
+  })
+
+  it('still loads remote images after "Show images"', () => {
+    const built = build('<img src="https://cdn.example/logo.png">', { allowImages: true })
+
+    expect(built.document).toContain('src="https://cdn.example/logo.png"')
+    expect(directiveOf(built.document, 'img-src')).toContain('https:')
+  })
+
+  it('keeps every other directive as strict as before', () => {
+    const off = policyOf(build('<p>x</p>').document).split('; ')
+    const on = policyOf(build('<p>x</p>', { allowImages: true }).document).split('; ')
+
+    // Only img-src differs between the two documents.
+    expect(off.filter((part) => !part.startsWith('img-src '))).toEqual(on.filter((part) => !part.startsWith('img-src ')))
+    expect(off).toContain("default-src 'none'")
+    expect(off).toContain('media-src data: blob:')
+    expect(off).toContain('font-src data:')
+    expect(off).toContain("connect-src 'none'")
+  })
+})
+
 describe('frame sandbox', () => {
   it('keeps the frame document canvas on the active reader background', () => {
     const { document } = build('<body bgcolor="white"><p>Terracotta</p></body>', {

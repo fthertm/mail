@@ -6,11 +6,14 @@ import { formatDateTime } from '@/utils/day.js'
 import { hasInlineImages, htmlToMailText } from '@/utils/mail-text.js'
 import { formatFingerprint } from '@/utils/pgp.js'
 import { pgpInputDigest, preparePgpMessage } from '@/utils/pgp-compose.js'
-import { quotesDecryptedText } from '@/utils/pgp-reply.js'
+import { quotedTextIn, quotesDecryptedText } from '@/utils/pgp-reply.js'
 import { isCancelled, pgpErrorMessage } from '@/utils/pgp-ui.js'
 
 /** What `form.pgp` holds when nothing is switched on. */
 export const noPgp = () => ({ encrypt: false, sign: false })
+
+// What a draft knows about its quote when the decrypted text is no longer at hand.
+const UNKNOWN = Symbol('quoted text not known')
 
 /** Flags from a stored draft, which may predate PGP or be damaged. */
 export function normalizePgpFlags(value) {
@@ -24,7 +27,12 @@ export function normalizePgpFlags(value) {
  * `form.pgp` is `{ encrypt, sign }`. When either is set the HTML body is replaced
  * by plain text (the armored block), see `preparePgpMessage`.
  *
- * @param {{ pgp: { encrypt: boolean, sign: boolean } }} form the composer's reactive form
+ * `form.pgpQuoted` says that a reply or forward quotes text of an encrypted mail the
+ * user decrypted. Like `form.pgp` it is kept in drafts and never sent; it is only a
+ * flag, so that the guard of `confirmQuotedPlaintext` outlives closing the draft.
+ *
+ * @param {{ pgp: { encrypt: boolean, sign: boolean }, pgpQuoted: boolean }} form the
+ *   composer's reactive form
  */
 export function usePgpCompose(form) {
   const { t } = useI18n()
@@ -33,9 +41,12 @@ export function usePgpCompose(form) {
   // The last prepared message and the digest of what it was made from. Sending the
   // same message again reuses it: see `pgpInputDigest`.
   let prepared = null
-  // What a reply or forward quotes of an encrypted mail the user decrypted (`null`
-  // when it quotes nothing of the kind). See `confirmQuotedPlaintext`.
+  // What a reply or forward quotes of an encrypted mail the user decrypted: that text;
+  // `UNKNOWN` for a draft saved as quoting such text whose quote can no longer be found
+  // in it; `null` when it quotes nothing of the kind. See `confirmQuotedPlaintext`.
   let quotedPlaintext = null
+  // The flag a draft carries counts even where `restore` did not run.
+  const quotedNow = () => quotedPlaintext ?? (form.pgpQuoted ? UNKNOWN : null)
 
   const active = computed(() => Boolean(form.pgp?.encrypt || form.pgp?.sign))
   // The switches are offered to people who have a key, and to a draft that already uses them.
@@ -57,12 +68,21 @@ export function usePgpCompose(form) {
     prepared = null
     quotedPlaintext = null
     form.pgp = noPgp()
+    form.pgpQuoted = false
   }
 
+  /**
+   * Take the PGP settings of a draft back. Call it once the form holds the draft:
+   * the guard of `confirmQuotedPlaintext` is rebuilt from `form.pgpQuoted` and the
+   * saved message. The decrypted text is not kept apart from it, but the quote in the
+   * message is what would be sent.
+   */
   function restore(flags) {
     prepared = null
-    quotedPlaintext = null
     form.pgp = normalizePgpFlags(flags)
+    // Drafts saved before the flag existed carry none.
+    form.pgpQuoted = Boolean(form.pgpQuoted)
+    quotedPlaintext = form.pgpQuoted ? quotedTextIn(form.content) || UNKNOWN : null
   }
 
   /**
@@ -74,6 +94,8 @@ export function usePgpCompose(form) {
    */
   async function applyReplyDefaults(quote) {
     quotedPlaintext = quote?.kind === 'encrypted' && typeof quote.text === 'string' ? quote.text : null
+    // What a draft keeps of it: that it does, not what the text says.
+    form.pgpQuoted = Boolean(quotedPlaintext?.trim())
     if (quote?.kind !== 'encrypted') return
     try {
       await store.load()
@@ -89,13 +111,19 @@ export function usePgpCompose(form) {
    * would go out in the clear, so ask first. Nothing is asked when the quote has
    * been deleted from the message.
    *
+   * A draft that was saved as quoting decrypted text, but whose quote can not be
+   * found in it any more, is asked about too, in words that do not claim more than
+   * is known: the text may have been moved out of the quote before it was saved.
+   *
    * @returns {Promise<boolean>} `false` when the user backed out
    */
   async function confirmQuotedPlaintext() {
-    if (form.pgp?.encrypt || quotedPlaintext === null) return true
-    if (!quotesDecryptedText(htmlToMailText(form.content), quotedPlaintext)) return true
+    const quoted = quotedNow()
+    if (form.pgp?.encrypt || quoted === null) return true
+    const known = quoted !== UNKNOWN
+    if (known && !quotesDecryptedText(htmlToMailText(form.content), quoted)) return true
     try {
-      await ElMessageBox.confirm(t('pgpQuoteLeak'), t('warning'), {
+      await ElMessageBox.confirm(t(known ? 'pgpQuoteLeak' : 'pgpQuoteLeakMaybe'), t('warning'), {
         type: 'warning',
         confirmButtonText: t('send'),
         cancelButtonText: t('cancel'),

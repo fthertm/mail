@@ -699,6 +699,7 @@ const en = {
     pgpImagesDropped: 'PGP messages are plain text, so images in this message will be left out. Send anyway?',
     pgpQuoteOmitted: 'The original message was encrypted and is not quoted.',
     pgpQuoteLeak: 'This message quotes text you decrypted, but encryption is off, so that text would be sent unencrypted. Send anyway?',
+    pgpQuoteLeakMaybe: 'This message answers a mail you decrypted, and encryption is off. Any text from that mail in it would be sent unencrypted. Send anyway?',
     pgpMultiKeysIntro: 'Some recipients have more than one public key. The message will be encrypted to every key listed, so whoever holds any of them can read it. Compare the fingerprints with the ones you verified, and delete keys you do not recognize in Settings.',
 
     // PGP: reading mail

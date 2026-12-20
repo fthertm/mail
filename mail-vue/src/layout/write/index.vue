@@ -230,6 +230,9 @@ const form = reactive({
   // Encrypt / sign this message with OpenPGP. A composer setting, not part of the mail: it is
   // kept in drafts and never sent to the server (see sendEmail).
   pgp: {encrypt: false, sign: false},
+  // Whether this reply or forward quotes text of an encrypted mail the user decrypted: a flag
+  // that lets a draft ask before that text goes out unencrypted. Kept in drafts, never sent.
+  pgpQuoted: false,
 })
 const pgpStore = usePgpStore()
 const {
@@ -455,6 +458,7 @@ async function sendEmail() {
   // attachments replace the editor's (the HTML part is empty).
   const mailFields = { ...toRaw(form) }
   delete mailFields.pgp
+  delete mailFields.pgpQuoted
   const request = { ...mailFields, ...pgpRequest }
   const payload = JSON.stringify(request)
   if (payload !== sendPayload) {

@@ -66,6 +66,26 @@ export function quotesDecryptedText(composedText, decryptedText) {
   return probes.some((line) => composed.includes(line))
 }
 
+/**
+ * What the quoted blocks of a message being written say: the `.nova-quoted` wrapper
+ * the composer puts around the quote of a reply or a forward.
+ *
+ * A draft that was saved while quoting decrypted text is read this way when it is
+ * opened again: the decrypted text itself is not kept apart from the message, but the
+ * quote in the message is what would be sent.
+ *
+ * @param {string} html the message as the editor holds it
+ * @returns {string} the text of the blocks, or '' when there are none
+ */
+export function quotedTextIn(html) {
+  const source = String(html ?? '')
+  if (!source) return ''
+  const doc = new DOMParser().parseFromString(source, 'text/html')
+  // What `htmlToMailText` leaves out of the text that is sent is not part of the quote.
+  doc.querySelectorAll('script, style, template, noscript').forEach((node) => node.remove())
+  return Array.from(doc.querySelectorAll('.nova-quoted'), (node) => node.textContent).join('\n').trim()
+}
+
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
 const escapeHtml = (text) => String(text ?? '').replace(/[&<>"']/g, (character) => ESCAPES[character])
 

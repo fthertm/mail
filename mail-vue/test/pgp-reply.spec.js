@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mailBodyText, pgpQuoteFor, pgpQuoteHtml, quoteTextToHtml, quotesDecryptedText } from '@/utils/pgp-reply.js'
+import { mailBodyText, pgpQuoteFor, pgpQuoteHtml, quoteTextToHtml, quotedTextIn, quotesDecryptedText } from '@/utils/pgp-reply.js'
 
 const MESSAGE = ['-----BEGIN PGP MESSAGE-----', '', 'wcBMA0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '=abcd', '-----END PGP MESSAGE-----'].join('\n')
 const SIGNED = [
@@ -90,6 +90,33 @@ describe('pgpQuoteHtml', () => {
 
   it('says so when an encrypted mail was not decrypted, instead of quoting ciphertext', () => {
     expect(pgpQuoteHtml({ kind: 'encrypted', text: null }, '<Not quoted>')).toBe('<p><em>&lt;Not quoted&gt;</em></p>')
+  })
+})
+
+describe('quotedTextIn', () => {
+  const TEXT = 'Quarterly numbers: 42\n<The launch code> is 4-8-15-16-23-42 & more.'
+
+  it('reads the quote of a reply the way the composer builds it', () => {
+    const html =
+      '<p>Thanks.</p><div><br>Sat 09:00 Alice wrote:</div>' +
+      `<blockquote class="mceNonEditable nova-quoted" style="margin: 0"><article>${quoteTextToHtml(TEXT)}</article></blockquote>`
+    expect(quotedTextIn(html)).toBe(TEXT)
+  })
+
+  it('reads the quote of a forward', () => {
+    expect(quotedTextIn(`<div class="nova-quoted">\n${quoteTextToHtml(TEXT)}\n</div>`)).toBe(TEXT)
+  })
+
+  it('says nothing about what the user wrote, or when the quote was deleted', () => {
+    expect(quotedTextIn('<p>Thanks, got the numbers.</p>')).toBe('')
+    expect(quotedTextIn('')).toBe('')
+    expect(quotedTextIn(null)).toBe('')
+  })
+
+  it('reads text, never markup, and runs nothing', () => {
+    const html = '<div class="nova-quoted"><img src=x onerror="globalThis.ran = true"><b>bold</b> <script>globalThis.ran = true</script></div>'
+    expect(quotedTextIn(html)).toBe('bold')
+    expect(globalThis.ran).toBeUndefined()
   })
 })
 

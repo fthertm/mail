@@ -5,9 +5,9 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { usePgpStore } from '@/store/pgp.js'
-import { PGP_ERROR, PgpError, decryptMessage, describePublicKey, encryptText, generateOwnKey, loadOpenPgp, signText } from '@/utils/pgp.js'
+import { PGP_ERROR, PgpError, decryptMessage, describePublicKey, encryptBytes, encryptText, generateOwnKey, loadOpenPgp, signText } from '@/utils/pgp.js'
 import { preparePgpMessage } from '@/utils/pgp-compose.js'
-import { pgpMessageInfo, pgpView } from '@/utils/pgp-reader.js'
+import { ATTACHMENT_TRUST, attachmentTrust, attachmentWarning, pgpAttachments, pgpMessageInfo, pgpView } from '@/utils/pgp-reader.js'
 import { pgpQuoteFor } from '@/utils/pgp-reply.js'
 import { quotedTextToHtml } from '@/utils/quoted-text.js'
 import { resetServer, rowFor, server } from './pgp-server-mock.js'
@@ -402,5 +402,143 @@ describe('a key that really carries the address (what stays possible without pin
     // The full fingerprint of the signing key is what the user compares with Bob's.
     expect(signature.fingerprint).toBe(crafted.fingerprint)
     expect(signature.fingerprint).not.toBe(bob.info.fingerprint)
+  })
+})
+
+describe('attachments under a signed message (review M3)', () => {
+  const bytesOf = (text) => new TextEncoder().encode(text)
+
+  /** An encrypted file for Alice, signed by `signer` (or not at all). */
+  const fileFor = (signer, data = 'the invoice') =>
+    encryptBytes({ data: bytesOf(data), filename: 'invoice.pdf', publicKeys: [alicePublic()], signingKey: signer })
+
+  /**
+   * Bob's signed and encrypted mail with `attachments` (name → encrypted bytes),
+   * decrypted the way the reader does it, and what the reader then lists.
+   */
+  async function readMail(attachments, { signer = bob.unlocked, emailId = 5 } = {}) {
+    const text = await encryptText({ text: 'Invoice attached.', publicKeys: [alicePublic()], signingKey: signer })
+    const message = {
+      emailId,
+      from: { email: 'bob@example.com' },
+      text,
+      attachments: Object.entries(attachments).map(([filename, bytes], index) => ({
+        attId: 10 + index,
+        filename,
+        size: bytes.length,
+        mimeType: 'application/octet-stream',
+      })),
+    }
+    const info = pgpMessageInfo(message)
+    await store.decryptInline({ emailId, armored: info.block.armored, senderEmail: 'bob@example.com' })
+    const view = pgpView(message, info, store)
+    return { view, list: pgpAttachments(message, info, view) }
+  }
+
+  /** Open one attachment the way the reader does, and say what it would show and ask. */
+  async function open(att, bytes) {
+    const file = await store.decryptAttachment({ bytes, senderEmail: att.pgp.senderEmail })
+    return {
+      file,
+      trust: attachmentTrust(att, file.signature),
+      warning: attachmentWarning(att, file.signature),
+    }
+  }
+
+  beforeEach(async () => {
+    await store.addContact(bob.info.publicKey)
+  })
+
+  it('a swapped, unsigned attachment is not left under "Valid signature": it is called unsigned and asked about', async () => {
+    const swapped = await fileFor(null, 'attacker invoice')
+    const { view, list } = await readMail({ 'invoice.pdf.pgp': swapped })
+    const [att] = list
+    const { file, trust, warning } = await open(att, swapped)
+
+    // The text is genuine, and its badge stays what it is ...
+    expect(view.signature.status).toBe('valid')
+    // ... the file is not covered by it, and the reader no longer lets that pass.
+    expect(file.signature.status).toBe('none')
+    expect(trust).toBe(ATTACHMENT_TRUST.UNSIGNED)
+    expect(warning).toBe('pgpAttachmentNotSigner')
+    // Until it is opened there is no telling, and the list says so.
+    expect(attachmentTrust(att)).toBe(ATTACHMENT_TRUST.UNCHECKED)
+  })
+
+  it('a file signed by the key that signed the text opens without a question', async () => {
+    const genuine = await fileFor(bob.unlocked)
+    const { view, list } = await readMail({ 'invoice.pdf.pgp': genuine })
+    const { file, trust, warning } = await open(list[0], genuine)
+
+    expect(file.signature.status).toBe('valid')
+    expect(file.signature.fingerprint).toBe(view.signature.fingerprint)
+    expect(trust).toBe(ATTACHMENT_TRUST.SIGNED)
+    expect(warning).toBe('')
+  })
+
+  it('a file signed by another key of the sender\'s is asked about: same address, not the same signer', async () => {
+    server.rows.push(rowFor(crafted))
+    const other = await fileFor(crafted.key)
+    const { view, list } = await readMail({ 'invoice.pdf.pgp': other })
+    const { file, trust, warning } = await open(list[0], other)
+
+    expect(file.signature.status).toBe('valid')
+    expect(file.signature.fingerprint).toBe(crafted.fingerprint)
+    expect(file.signature.fingerprint).not.toBe(view.signature.fingerprint)
+    expect(trust).toBe(ATTACHMENT_TRUST.OTHER_SIGNER)
+    expect(warning).toBe('pgpAttachmentNotSigner')
+  })
+
+  it('a file signed by a stranger is asked about', async () => {
+    const strange = await fileFor(mallory.unlocked)
+    const { list } = await readMail({ 'invoice.pdf.pgp': strange })
+    const { file, trust, warning } = await open(list[0], strange)
+
+    expect(file.signature.status).toBe('unknown')
+    expect(trust).toBe(ATTACHMENT_TRUST.OTHER_SIGNER)
+    expect(warning).toBe('pgpAttachmentNotSigner')
+  })
+
+  it('a signature that does not match the file is asked about, whatever the text says', async () => {
+    // Bob really signed "the real invoice"; the attacker swapped the content under his signature.
+    const openpgp = await loadOpenPgp()
+    const signed = await openpgp.sign({
+      message: await openpgp.createMessage({ binary: bytesOf('the real invoice'), filename: 'invoice.pdf' }),
+      signingKeys: bob.unlocked,
+      format: 'object',
+    })
+    signed.packets.findPacket(openpgp.enums.packet.literalData).setBytes(bytesOf('attacker invoice'), openpgp.enums.literal.binary)
+    const forged = await openpgp.encrypt({
+      message: signed,
+      encryptionKeys: await openpgp.readKey({ armoredKey: alicePublic() }),
+      format: 'binary',
+    })
+
+    // Under a valid text, and under a text that is not signed at all.
+    for (const signer of [bob.unlocked, null]) {
+      const { list } = await readMail({ 'invoice.pdf.pgp': forged }, { signer })
+      const { file, trust, warning } = await open(list[0], forged)
+      expect(file.signature.status).toBe('invalid')
+      expect(trust).toBe(ATTACHMENT_TRUST.INVALID)
+      expect(warning).toBe('pgpAttachmentSigInvalid')
+    }
+  })
+
+  it('a plain attachment under a valid signature is marked, and asked about before it is fetched', async () => {
+    const message = {
+      emailId: 7,
+      from: { email: 'bob@example.com' },
+      text: await signText({ text: 'Invoice attached.', signingKey: bob.unlocked }),
+      attachments: [{ attId: 3, filename: 'invoice.pdf', size: 4, mimeType: 'application/pdf' }],
+    }
+    const info = pgpMessageInfo(message)
+    expect(pgpAttachments(message, info, null)[0].textSignature).toBeUndefined()
+    await store.verifySigned({ emailId: 7, armored: info.block.armored, senderEmail: 'bob@example.com' })
+    const view = pgpView(message, info, store)
+    const [att] = pgpAttachments(message, info, view)
+
+    expect(view.signature.status).toBe('valid')
+    expect(attachmentTrust(att)).toBe(ATTACHMENT_TRUST.UNSIGNED)
+    expect(attachmentWarning(att)).toBe('pgpAttachmentNotSigner')
   })
 })

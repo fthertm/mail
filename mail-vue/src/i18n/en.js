@@ -725,6 +725,11 @@ const en = {
     pgpEncryptedPreview: 'Encrypted message',
     pgpEncryptedAttachment: 'Encrypted attachment',
     pgpAttachmentSigInvalid: 'The signature of {name} is invalid, so the file may have been changed. Open it anyway?',
+    pgpAttachmentNotSigner: '{name} is not signed by the key that signed the text of this message, so it may have been swapped. Open it anyway?',
+    pgpAttUnchecked: 'Signature is checked when you open it',
+    pgpAttUnsigned: 'Not signed: the signature on the text does not cover this file',
+    pgpAttOtherSigner: 'Signed by a different key than the text',
+    pgpAttInvalid: 'Invalid signature: the file may have been changed',
     pgpMimeNote: 'Decrypted from a PGP/MIME message. Only a signature inside the encryption can be checked here.',
 
     // PGP: errors

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import en from '../src/i18n/en.js'
 import { PGP_ERROR, PgpError } from '../src/utils/pgp.js'
-import { pgpErrorMessage, recipientProblemText } from '../src/utils/pgp-ui.js'
+import { ATTACHMENT_TRUST, attachmentWarning } from '../src/utils/pgp-reader.js'
+import { attachmentTrustLine, pgpErrorMessage, recipientProblemText } from '../src/utils/pgp-ui.js'
 
 /**
  * Guards the PGP strings: a key the UI asks for must exist (a missing key is
@@ -97,5 +98,38 @@ describe('PGP strings', () => {
   it('tells how long a passphrase must be', () => {
     const message = pgpErrorMessage(new PgpError(PGP_ERROR.PASSPHRASE_SHORT), translate)
     expect(message).toMatch(/\b\d+\b/)
+  })
+
+  // Review M3: what the list says about an attachment, and what it asks before one is opened.
+  it('has a line for every attachment state that needs one, with its placeholders filled', () => {
+    const tones = new Set()
+    for (const trust of Object.values(ATTACHMENT_TRUST)) {
+      for (const vouched of [true, false]) {
+        const line = attachmentTrustLine(trust, { email: 'bob@example.com', vouched }, translate)
+        expect(line, trust).not.toBeNull()
+        expect(line.text, trust).toBeTruthy()
+        expect(line.text, trust).not.toMatch(PLACEHOLDER)
+        expect(line.text, trust).not.toContain('MISSING:')
+        tones.add(line.tone)
+      }
+    }
+    expect([...tones].sort()).toEqual(['danger', 'muted', 'ok', 'warning'])
+    expect(attachmentTrustLine(null, {}, translate)).toBeNull()
+    // Said as the sender's own signature, so it reads like the badge above the text.
+    expect(attachmentTrustLine(ATTACHMENT_TRUST.SIGNED, { email: 'bob@example.com' }, translate).text).toContain('bob@example.com')
+  })
+
+  it('asks about a file with a question that names it', () => {
+    const asked = new Set()
+    for (const signature of [{ status: 'none' }, { status: 'unknown' }, { status: 'invalid' }, { status: 'valid', fingerprint: 'B' }]) {
+      const key = attachmentWarning({ pgp: { source: 'file' }, textSignature: { status: 'valid', fingerprint: 'A' } }, signature)
+      if (key) asked.add(key)
+    }
+    expect([...asked].sort()).toEqual(['pgpAttachmentNotSigner', 'pgpAttachmentSigInvalid'])
+    for (const key of asked) {
+      expect(key in en, key).toBe(true)
+      expect(translate(key, { name: 'invoice.pdf' }), key).toContain('invoice.pdf')
+      expect(translate(key, { name: 'invoice.pdf' }), key).not.toMatch(PLACEHOLDER)
+    }
   })
 })

@@ -5,7 +5,7 @@
  * that; the reader hands in what it has (`plaintext`, `signed`) and gets back
  * what to put on screen.
  */
-import { findPgpBlock } from '@/utils/pgp.js'
+import { SIGNATURE_STATUS, findPgpBlock } from '@/utils/pgp.js'
 import { findPgpMimeAttachment } from '@/utils/pgp-mime.js'
 import { mailBodyText } from '@/utils/pgp-reply.js'
 
@@ -135,11 +135,16 @@ export function plainFileName(name) {
  *    hidden once the mail is decrypted (the payload stays listed before that, so
  *    the raw message can still be downloaded).
  *
+ * Each file of the mail itself also carries `textSignature`, the signature on
+ * the text (once there is one): that is what `attachmentTrust` judges it against.
+ *
  * @param {object} message
  * @param {PgpInfo} info
  * @param {ReturnType<typeof pgpView>} view
  */
 export function pgpAttachments(message, info, view) {
+  const textSignature = view?.signature
+  const withText = (attachment) => (textSignature ? { ...attachment, textSignature } : attachment)
   const list = []
   for (const attachment of message?.attachments || []) {
     if (info.kind === 'mime' && PGP_MIME_CONTROL_TYPE.test(String(attachment?.mimeType || ''))) continue
@@ -148,14 +153,16 @@ export function pgpAttachments(message, info, view) {
       continue
     }
     if (ENCRYPTED_FILE_NAME.test(String(attachment?.filename || ''))) {
-      list.push({
-        ...attachment,
-        filename: plainFileName(attachment.filename),
-        pgp: { source: 'file', senderEmail: message.from?.email || '' },
-      })
+      list.push(
+        withText({
+          ...attachment,
+          filename: plainFileName(attachment.filename),
+          pgp: { source: 'file', senderEmail: message.from?.email || '' },
+        }),
+      )
       continue
     }
-    list.push(attachment)
+    list.push(withText(attachment))
   }
   ;(view?.attachments || []).forEach((attachment, index) => {
     list.push({
@@ -167,6 +174,89 @@ export function pgpAttachments(message, info, view) {
     })
   })
   return list
+}
+
+/**
+ * How an attachment stands against the signature on the text of its mail.
+ *
+ * The badge on a mail speaks for its text. A file is a separate thing: nothing
+ * ties it to that signature unless the file carries one of its own, made by the
+ * same key. Whoever can change a mail on its way can swap an attachment and leave
+ * the text, and its valid badge, alone.
+ */
+export const ATTACHMENT_TRUST = Object.freeze({
+  /** Signed, and when the text is signed too, by the same key. */
+  SIGNED: 'signed',
+  /** Signed, but not by the key that signed the text (one the user has or not). */
+  OTHER_SIGNER: 'other-signer',
+  /** Signed by a key the user does not have, and there is no signed text to compare with. */
+  UNKNOWN_SIGNER: 'unknown-signer',
+  /** Carries no signature, or is a plain file, which can not carry one. */
+  UNSIGNED: 'unsigned',
+  /** Has a signature that does not match the file. */
+  INVALID: 'invalid',
+  /** An encrypted file that has not been opened: its signature is inside it. */
+  UNCHECKED: 'unchecked',
+})
+
+/**
+ * What to say about one attachment of a PGP mail, or `null` when there is nothing
+ * to add to the badge above the text.
+ *
+ *  - the files inside a decrypted PGP/MIME mail were signed together with its
+ *    text, so the badge covers them: `null`;
+ *  - a plain attachment can not carry a signature, so under a valid signature on
+ *    the text it is the one thing that is not vouched for: `UNSIGNED`;
+ *  - an encrypted file (`name.pgp`) has a signature of its own, inside it. That is
+ *    `fileSignature`, known once the file has been opened. It is compared with the
+ *    signature on the text by the key that made it.
+ *
+ * @param {object} attachment an entry of `pgpAttachments`
+ * @param {{ status?: string, fingerprint?: string } | null} [fileSignature]
+ * @returns {string | null} one of `ATTACHMENT_TRUST`
+ */
+export function attachmentTrust(attachment, fileSignature = null) {
+  const source = attachment?.pgp?.source
+  if (source === 'memory') return null
+
+  const text = attachment?.textSignature
+  const vouched = text?.status === SIGNATURE_STATUS.VALID
+  if (source !== 'file') return vouched ? ATTACHMENT_TRUST.UNSIGNED : null
+  if (!fileSignature) return vouched ? ATTACHMENT_TRUST.UNCHECKED : null
+
+  switch (fileSignature.status) {
+    case SIGNATURE_STATUS.INVALID:
+      return ATTACHMENT_TRUST.INVALID
+    case SIGNATURE_STATUS.VALID:
+      // Two signatures are by the same key only if both say which key it was.
+      return !vouched || (text.fingerprint && text.fingerprint === fileSignature.fingerprint)
+        ? ATTACHMENT_TRUST.SIGNED
+        : ATTACHMENT_TRUST.OTHER_SIGNER
+    case SIGNATURE_STATUS.UNKNOWN:
+      return vouched ? ATTACHMENT_TRUST.OTHER_SIGNER : ATTACHMENT_TRUST.UNKNOWN_SIGNER
+    default:
+      // No signature at all, or one this can not place: never the same signer.
+      return ATTACHMENT_TRUST.UNSIGNED
+  }
+}
+
+/**
+ * What to ask the reader before an attachment is opened: the i18n key of the
+ * question, or `''` when it can go straight ahead.
+ *
+ * A signature that does not match the file always asks. Under a valid signature
+ * on the text so does a file that is not signed by the same key; with no valid
+ * signature on the text the badge above it already says "not verified", so there
+ * is nothing the file could borrow.
+ *
+ * @param {object} attachment an entry of `pgpAttachments`
+ * @param {{ status?: string, fingerprint?: string } | null} [fileSignature]
+ */
+export function attachmentWarning(attachment, fileSignature = null) {
+  const trust = attachmentTrust(attachment, fileSignature)
+  if (trust === ATTACHMENT_TRUST.INVALID) return 'pgpAttachmentSigInvalid'
+  if (attachment?.textSignature?.status !== SIGNATURE_STATUS.VALID) return ''
+  return trust === ATTACHMENT_TRUST.UNSIGNED || trust === ATTACHMENT_TRUST.OTHER_SIGNER ? 'pgpAttachmentNotSigner' : ''
 }
 
 /**

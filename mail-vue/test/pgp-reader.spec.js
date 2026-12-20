@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { blobTypeFor, outsideText, pgpAttachments, pgpMessageInfo, pgpView, plainFileName } from '../src/utils/pgp-reader.js'
+import {
+  ATTACHMENT_TRUST,
+  attachmentTrust,
+  attachmentWarning,
+  blobTypeFor,
+  outsideText,
+  pgpAttachments,
+  pgpMessageInfo,
+  pgpView,
+  plainFileName,
+} from '../src/utils/pgp-reader.js'
 
 const MESSAGE_BLOCK = [
   '-----BEGIN PGP MESSAGE-----',
@@ -158,6 +168,122 @@ describe('pgpAttachments', () => {
     const after = pgpAttachments(message, info, view)
     expect(after).toHaveLength(1)
     expect(after[0]).toMatchObject({ filename: 'inside.txt', size: 2, pgp: { source: 'memory', content } })
+  })
+})
+
+// Review M3: the badge on a mail speaks for its text. A file is vouched for only by a
+// signature of its own, made by the key that signed the text.
+describe('attachments and the signature on the text (review M3)', () => {
+  const BOB = 'AAAA1111AAAA1111AAAA1111AAAA1111AAAA1111'
+  const MALLORY = 'BBBB2222BBBB2222BBBB2222BBBB2222BBBB2222'
+  const textValid = { status: 'valid', fingerprint: BOB }
+  const fileBy = (fingerprint) => ({ status: 'valid', fingerprint })
+
+  const message = mail({
+    from: { email: 'bob@example.com' },
+    attachments: [
+      { attId: 1, filename: 'plan.pdf.pgp', size: 10 },
+      { attId: 2, filename: 'photo.png', size: 5 },
+    ],
+  })
+  const info = pgpMessageInfo(message)
+  const listWith = (signature) => pgpAttachments(message, info, signature ? { text: 'x', signature, attachments: [] } : null)
+  const [encryptedFile, plainFile] = listWith(textValid)
+
+  it('hands each listed file the signature on the text it is judged against', () => {
+    expect(encryptedFile.textSignature).toEqual(textValid)
+    expect(plainFile.textSignature).toEqual(textValid)
+    // Nothing to judge against before the text is decrypted or verified.
+    for (const att of listWith(null)) expect(att.textSignature).toBeUndefined()
+    expect(listWith(null)[1]).toBe(message.attachments[1])
+  })
+
+  it('does not decorate the files inside a decrypted PGP/MIME mail: they were signed with the text', () => {
+    const mime = mail({ attachments: [{ attId: 4, filename: 'encrypted.asc', mimeType: 'application/octet-stream' }] })
+    const view = { signature: textValid, attachments: [{ filename: 'inside.txt', mimeType: 'text/plain', content: new Uint8Array([1]) }] }
+    const [inside] = pgpAttachments(mime, pgpMessageInfo(mime), view)
+    expect(inside.pgp.source).toBe('memory')
+    expect(inside.textSignature).toBeUndefined()
+    expect(attachmentTrust(inside)).toBeNull()
+    expect(attachmentWarning(inside)).toBe('')
+  })
+
+  describe('a plain attachment can not carry a signature', () => {
+    it('is called unsigned under a valid signature on the text, and asked about', () => {
+      expect(attachmentTrust(plainFile)).toBe(ATTACHMENT_TRUST.UNSIGNED)
+      expect(attachmentWarning(plainFile)).toBe('pgpAttachmentNotSigner')
+    })
+
+    it.each([
+      ['no signature', { status: 'none' }],
+      ['a signature by a key the reader does not have', { status: 'unknown' }],
+      ['an invalid signature', { status: 'invalid' }],
+      ['nothing checked yet', undefined],
+    ])('is left alone when the text carries %s: there is no valid badge to lend it', (_name, signature) => {
+      const [, plain] = listWith(signature)
+      expect(attachmentTrust(plain)).toBeNull()
+      expect(attachmentWarning(plain)).toBe('')
+    })
+
+    it('is nothing special in a mail that has no PGP in it', () => {
+      expect(attachmentTrust({ attId: 3, filename: 'a.pdf' })).toBeNull()
+      expect(attachmentWarning({ attId: 3, filename: 'a.pdf' })).toBe('')
+      expect(attachmentTrust(null)).toBeNull()
+    })
+  })
+
+  describe('an encrypted file carries its own signature, known once it is opened', () => {
+    it('is unchecked until then, and says so only where a valid badge could mislead', () => {
+      expect(attachmentTrust(encryptedFile)).toBe(ATTACHMENT_TRUST.UNCHECKED)
+      expect(attachmentWarning(encryptedFile)).toBe('')
+      expect(attachmentTrust(listWith({ status: 'none' })[0])).toBeNull()
+      expect(attachmentTrust(listWith(null)[0])).toBeNull()
+    })
+
+    it('is signed when the key that signed the text signed it', () => {
+      expect(attachmentTrust(encryptedFile, fileBy(BOB))).toBe(ATTACHMENT_TRUST.SIGNED)
+      expect(attachmentWarning(encryptedFile, fileBy(BOB))).toBe('')
+    })
+
+    it('without a signature, under a valid one on the text: asks (this is the swapped file)', () => {
+      expect(attachmentTrust(encryptedFile, { status: 'none' })).toBe(ATTACHMENT_TRUST.UNSIGNED)
+      expect(attachmentWarning(encryptedFile, { status: 'none' })).toBe('pgpAttachmentNotSigner')
+    })
+
+    it('by another key, a known one or not, under a valid one on the text: asks', () => {
+      expect(attachmentTrust(encryptedFile, fileBy(MALLORY))).toBe(ATTACHMENT_TRUST.OTHER_SIGNER)
+      expect(attachmentWarning(encryptedFile, fileBy(MALLORY))).toBe('pgpAttachmentNotSigner')
+      expect(attachmentTrust(encryptedFile, { status: 'unknown' })).toBe(ATTACHMENT_TRUST.OTHER_SIGNER)
+      expect(attachmentWarning(encryptedFile, { status: 'unknown' })).toBe('pgpAttachmentNotSigner')
+    })
+
+    it('with a signature that does not match the file: always asks, what the text says', () => {
+      for (const signature of [textValid, { status: 'none' }, { status: 'invalid' }, null]) {
+        const [file] = listWith(signature)
+        expect(attachmentTrust(file, { status: 'invalid' })).toBe(ATTACHMENT_TRUST.INVALID)
+        expect(attachmentWarning(file, { status: 'invalid' })).toBe('pgpAttachmentSigInvalid')
+      }
+    })
+
+    it('treats a signature it can not place as no signature, never as the same signer', () => {
+      expect(attachmentTrust(encryptedFile, {})).toBe(ATTACHMENT_TRUST.UNSIGNED)
+      expect(attachmentTrust(encryptedFile, { status: 'something else' })).toBe(ATTACHMENT_TRUST.UNSIGNED)
+      // Two valid signatures whose keys are not known by name are not "the same".
+      const noName = listWith({ status: 'valid', fingerprint: '' })[0]
+      expect(attachmentTrust(noName, { status: 'valid', fingerprint: '' })).toBe(ATTACHMENT_TRUST.OTHER_SIGNER)
+      expect(attachmentTrust(noName, { status: 'valid' })).toBe(ATTACHMENT_TRUST.OTHER_SIGNER)
+    })
+
+    it('only reports what the file says when the text has no valid signature to compare with', () => {
+      const [loose] = listWith({ status: 'none' })
+      expect(attachmentTrust(loose, fileBy(MALLORY))).toBe(ATTACHMENT_TRUST.SIGNED)
+      expect(attachmentTrust(loose, { status: 'unknown' })).toBe(ATTACHMENT_TRUST.UNKNOWN_SIGNER)
+      expect(attachmentTrust(loose, { status: 'none' })).toBe(ATTACHMENT_TRUST.UNSIGNED)
+      // Nothing to ask about: the badge above says "not verified" already.
+      for (const signature of [fileBy(MALLORY), { status: 'unknown' }, { status: 'none' }]) {
+        expect(attachmentWarning(loose, signature)).toBe('')
+      }
+    })
   })
 })
 

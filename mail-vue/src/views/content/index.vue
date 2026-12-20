@@ -232,6 +232,11 @@
                       <span v-if="isRiskyAttachment(att)" class="att-risk" :title="attachmentRiskHint(att)">
                         ⚠ {{ attachmentRiskHint(att) }}
                       </span>
+                      <!-- The badge above the text speaks for the text only: what it
+                           says about this file comes from the file itself. -->
+                      <span v-if="att.signatureLine" class="att-sig" :class="`is-${att.signatureLine.tone}`" :title="att.signatureLine.text">
+                        {{ att.signatureLine.text }}
+                      </span>
                     </div>
                     <div class="att-size">{{ formatBytes(att.size) }}</div>
                     <div class="opt-icon att-icon">
@@ -311,8 +316,8 @@ import {attachmentRisk} from '@/utils/attachment-risk.js'
 import PgpMessageBar from '@/components/pgp-message-bar/index.vue'
 import {usePgpStore} from '@/store/pgp.js'
 import {PGP_ERROR, PgpError, SIGNATURE_STATUS} from '@/utils/pgp.js'
-import {blobTypeFor, pgpAttachments, pgpMessageInfo, pgpView} from '@/utils/pgp-reader.js'
-import {isCancelled, pgpErrorMessage} from '@/utils/pgp-ui.js'
+import {attachmentTrust, attachmentWarning, blobTypeFor, pgpAttachments, pgpMessageInfo, pgpView} from '@/utils/pgp-reader.js'
+import {attachmentTrustLine, isCancelled, pgpErrorMessage} from '@/utils/pgp-ui.js'
 import {alertNewMail} from '@/utils/new-mail-alert.js'
 import {DEFAULT_PALETTES} from '@/utils/theme-palette.js'
 import {playReaderOpen, playReaderClose, readerUnmounted} from '@/utils/mail-transition.js'
@@ -522,13 +527,36 @@ const pgpKindOf = (message) => pgpMessageInfo(message).kind
 /** What replaces the body of a PGP mail once it is decrypted or verified, if anything. */
 const pgpFor = (message) => pgpView(message, pgpMessageInfo(message), pgpStore)
 
+// What an encrypted attachment turned out to be signed with, by attachment id. The
+// signature is inside the file, so it is known once the file has been opened.
+// (Nothing secret: a verdict, the signer's fingerprint and the time it was made.)
+const fileSignatures = reactive(new Map())
+
+/** The line under an attachment's name, when its signature is worth a word. */
+function signatureLineOf(att) {
+  const trust = attachmentTrust(att, fileSignatures.get(att.attId))
+  return attachmentTrustLine(
+    trust,
+    {email: att.pgp?.senderEmail || '', vouched: att.textSignature?.status === SIGNATURE_STATUS.VALID},
+    t,
+  )
+}
+
 // The attachment list of every message, with encrypted files under their real
-// name and the files found inside a decrypted PGP/MIME mail added to it.
+// name and the files found inside a decrypted PGP/MIME mail added to it. Under a
+// signed mail each file also says how it stands against that signature.
 const attachmentLists = computed(() => {
   const lists = new Map()
   for (const message of thread.value.messages) {
     const info = pgpMessageInfo(message)
-    lists.set(message.id, pgpAttachments(message, info, pgpView(message, info, pgpStore)))
+    const list = pgpAttachments(message, info, pgpView(message, info, pgpStore))
+    lists.set(
+      message.id,
+      list.map((att) => {
+        const signatureLine = signatureLineOf(att)
+        return signatureLine ? {...att, signatureLine} : att
+      }),
+    )
   }
   return lists
 })
@@ -554,25 +582,42 @@ async function loadAttachmentBlob(att) {
     return new Blob([att.pgp.content], {type: blobTypeFor(att.filename)})
   }
 
-  const blob = await fetchAttachmentBlob(att.attId)
-  if (att.pgp?.source !== 'file') return blob
+  // A plain file can not carry a signature, so a valid one on the text must not be
+  // taken to cover it: ask before it is even fetched.
+  if (att.pgp?.source !== 'file') {
+    await confirmAttachment(att)
+    return fetchAttachmentBlob(att.attId)
+  }
 
+  const blob = await fetchAttachmentBlob(att.attId)
   const file = await pgpStore.decryptAttachment({
     bytes: new Uint8Array(await blob.arrayBuffer()),
     senderEmail: att.pgp.senderEmail || '',
   })
-  if (file.signature?.status === SIGNATURE_STATUS.INVALID) {
-    try {
-      await ElMessageBox.confirm(t('pgpAttachmentSigInvalid', {name: att.filename || ''}), t('warning'), {
-        type: 'warning',
-        confirmButtonText: t('download'),
-        cancelButtonText: t('cancel'),
-      })
-    } catch {
-      throw new PgpError(PGP_ERROR.CANCELLED)
-    }
-  }
+  // Kept for the list, whatever is answered: the file says what it turned out to be.
+  fileSignatures.set(att.attId, file.signature)
+  await confirmAttachment(att, file.signature)
   return new Blob([file.data], {type: blobTypeFor(att.filename)})
+}
+
+/**
+ * Ask before a file is opened that the signature on the text does not vouch for:
+ * one whose own signature is invalid, or, under a valid signature on the text, one
+ * that is not signed by the same key (see `attachmentWarning`). Declining stops
+ * the open.
+ */
+async function confirmAttachment(att, signature = null) {
+  const question = attachmentWarning(att, signature)
+  if (!question) return
+  try {
+    await ElMessageBox.confirm(t(question, {name: att.filename || ''}), t('warning'), {
+      type: 'warning',
+      confirmButtonText: t('download'),
+      cancelButtonText: t('cancel'),
+    })
+  } catch {
+    throw new PgpError(PGP_ERROR.CANCELLED)
+  }
 }
 
 /** What to tell the reader when an attachment could not be opened. */
@@ -2411,6 +2456,28 @@ defineExpose({
   color: var(--el-color-warning);
   font-size: 12px;
   line-height: 1.35;
+}
+
+/* How an attachment stands against the signature on the text. */
+.att-sig {
+  display: block;
+  margin-top: 2px;
+  color: var(--secondary-text-color);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.att-sig.is-ok {
+  color: var(--nm-accent);
+}
+
+.att-sig.is-warning {
+  color: var(--el-color-warning);
+}
+
+.att-sig.is-danger {
+  color: var(--nm-danger);
+  font-weight: 600;
 }
 
 .email-text {

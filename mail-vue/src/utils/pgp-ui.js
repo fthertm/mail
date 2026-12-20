@@ -3,6 +3,7 @@
  * turning errors into sentences, and getting key files in and out of the page.
  */
 import { PGP_ERROR, PGP_MIN_PASSPHRASE_LENGTH, PgpError } from '@/utils/pgp.js'
+import { ATTACHMENT_TRUST } from '@/utils/pgp-reader.js'
 
 /** A key file (a few KB) is never larger than this; refuse anything else before reading it. */
 export const MAX_KEY_FILE_BYTES = 1024 * 1024
@@ -39,6 +40,35 @@ export function pgpErrorMessage(error, t) {
       })
     default:
       return t(error.code)
+  }
+}
+
+/**
+ * The line under an attachment's name: how it stands against the signature on the
+ * text of its mail (see `attachmentTrust`), or `null` when there is nothing to add.
+ *
+ * @param {string | null} trust one of `ATTACHMENT_TRUST`
+ * @param {{ email?: string, vouched?: boolean }} context `email`: the sender;
+ *   `vouched`: the text carries a valid signature
+ * @param {(key: string, params?: object) => string} t the vue-i18n translate function
+ * @returns {{ tone: 'ok' | 'warning' | 'danger' | 'muted', text: string } | null}
+ */
+export function attachmentTrustLine(trust, { email = '', vouched = false } = {}, t) {
+  switch (trust) {
+    case ATTACHMENT_TRUST.SIGNED:
+      return { tone: 'ok', text: t('pgpSigValid', { email }) }
+    case ATTACHMENT_TRUST.OTHER_SIGNER:
+      return { tone: 'warning', text: t('pgpAttOtherSigner') }
+    case ATTACHMENT_TRUST.UNKNOWN_SIGNER:
+      return { tone: 'warning', text: t('pgpSigUnknown', { email }) }
+    case ATTACHMENT_TRUST.UNSIGNED:
+      return { tone: 'warning', text: vouched ? t('pgpAttUnsigned') : t('pgpSigNone') }
+    case ATTACHMENT_TRUST.INVALID:
+      return { tone: 'danger', text: t('pgpAttInvalid') }
+    case ATTACHMENT_TRUST.UNCHECKED:
+      return { tone: 'muted', text: t('pgpAttUnchecked') }
+    default:
+      return null
   }
 }
 

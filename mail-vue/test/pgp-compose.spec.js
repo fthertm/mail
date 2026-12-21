@@ -11,6 +11,7 @@ import {
   bytesToBase64,
   pgpInputDigest,
   preparePgpMessage,
+  recipientMultiKeys,
   recipientProblems,
 } from '@/utils/pgp-compose.js'
 
@@ -133,6 +134,40 @@ describe('helpers', () => {
       { email: 'c@example.com', state: 'unusable', reason: PGP_ERROR.KEY_EXPIRED },
     ])
     expect(recipientProblems(undefined)).toEqual([])
+  })
+
+  // Review L1: the composer says which keys a recipient's mail goes to.
+  it('lists the recipients that have more than one usable key', () => {
+    const first = { keyId: 1, kind: 'contact', fingerprint: 'A'.repeat(40), createTime: '2026-01-01 00:00:01' }
+    const second = { keyId: 2, kind: 'contact', fingerprint: 'B'.repeat(40), createTime: '2026-01-01 00:00:02' }
+
+    expect(
+      recipientMultiKeys({
+        'one@example.com': { state: 'ready', keys: ['k'], candidates: [first] },
+        'two@example.com': { state: 'ready', keys: ['k', 'l'], candidates: [first, second] },
+        'gone@example.com': { state: 'missing', keys: [] },
+        'old@example.com': { state: 'unusable', keys: [], reason: PGP_ERROR.KEY_EXPIRED },
+      }),
+    ).toEqual([{ email: 'two@example.com', keys: [first, second] }])
+    expect(recipientMultiKeys(undefined)).toEqual([])
+    expect(recipientMultiKeys({})).toEqual([])
+  })
+
+  it('finds a recipient with two keys through the store, and no one else', async () => {
+    // A second key that carries Carol's address as well as Dave's.
+    const { privateKey } = await openpgp.generateKey({
+      userIDs: [{ name: 'Dave', email: 'dave@example.net' }, { name: 'Carol', email: 'carol@example.net' }],
+      type: 'ecc',
+      curve: 'curve25519Legacy',
+      format: 'object',
+    })
+    await store.addContact(carol.payload.publicKey)
+    await store.addContact(privateKey.toPublic().armor())
+
+    const multi = recipientMultiKeys(await store.recipientStatus(['carol@example.net', 'dave@example.net', 'nobody@example.net']))
+
+    expect(multi.map((entry) => entry.email)).toEqual(['carol@example.net'])
+    expect(multi[0].keys.map((key) => key.fingerprint).sort()).toEqual([carol.payload.fingerprint, privateKey.getFingerprint().toUpperCase()].sort())
   })
 
   it('counts an address the store gave no answer for as missing', () => {

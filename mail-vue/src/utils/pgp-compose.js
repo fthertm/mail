@@ -73,6 +73,21 @@ export function recipientProblems(status, wanted = Object.keys(status || {})) {
 }
 
 /**
+ * The recipients that have more than one usable key. The message goes to every
+ * one of them (see `confirmAmbiguousKeys`), so the composer says so before the
+ * user presses Send (review L1).
+ *
+ * @param {Record<string, { state: string, candidates?: Array<{ fingerprint: string, kind: string, createTime: string }> }>} status
+ *   the result of the store's `recipientStatus`
+ * @returns {Array<{ email: string, keys: Array<{ fingerprint: string, kind: string, createTime: string }> }>}
+ */
+export function recipientMultiKeys(status) {
+  return Object.entries(status || {})
+    .filter(([, entry]) => entry?.state === 'ready' && (entry.candidates?.length || 0) > 1)
+    .map(([email, entry]) => ({ email, keys: entry.candidates }))
+}
+
+/**
  * Pick which of the user's own keys belongs to a sender address: an unlocked one
  * when there is one (no passphrase needed), otherwise the newest.
  */

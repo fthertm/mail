@@ -3,7 +3,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { usePgpStore } from '@/store/pgp.js'
-import { PGP_ERROR, PGP_MAX_PUBLIC_KEY_CHARS, PgpError, SIGNATURE_STATUS, encryptBytes, encryptText, generateOwnKey, loadOpenPgp, signText } from '@/utils/pgp.js'
+import { PGP_ERROR, PGP_MAX_PUBLIC_KEY_CHARS, PgpError, SIGNATURE_STATUS, encryptBytes, encryptText, generateOwnKey, importPublicKey, loadOpenPgp, signText } from '@/utils/pgp.js'
 import { resetUserScopedCaches } from '@/utils/user-scoped-cache.js'
 
 // An in-memory stand-in for the Worker's /pgp routes, with the same contract:
@@ -387,6 +387,89 @@ describe('contacts and recipients', () => {
       await store.addContact(wide)
       expect(server.calls.add).toBe(1)
       expect(server.rows[0].publicKey.length).toBeLessThanOrEqual(PGP_MAX_PUBLIC_KEY_CHARS)
+    })
+  })
+
+  // Review L1: a key can carry an address that a stored key carries too. The
+  // import dialog asks the store before the key is added.
+  describe('a key that carries the address of a stored key', () => {
+    let bob
+
+    /** Mallory's key: an address of his own and a second user ID for Bob. */
+    async function malloryKey() {
+      const { privateKey } = await openpgp.generateKey({
+        userIDs: [
+          { name: 'Mallory', email: 'mallory@evil.example' },
+          { name: 'Bob', email: 'bob@example.com' },
+        ],
+        type: 'ecc',
+        curve: 'curve25519Legacy',
+        format: 'object',
+      })
+      return privateKey.toPublic().armor()
+    }
+
+    beforeEach(async () => {
+      bob ??= await generateOwnKey({ name: 'Bob', email: 'bob@example.com', passphrase: PASS })
+    })
+
+    it('is reported, with the key that has the address, before it is added', async () => {
+      await store.addContact(bob.payload.publicKey)
+      const info = await importPublicKey(await malloryKey())
+
+      expect(await store.sharedAddressesFor(info)).toEqual([
+        { email: 'bob@example.com', keys: [{ fingerprint: bob.payload.fingerprint, kind: 'contact' }] },
+      ])
+      // Asking adds nothing.
+      expect(store.contacts).toHaveLength(1)
+      expect(server.calls.add).toBe(1)
+    })
+
+    it('is what makes an address answer with two keys once it is added', async () => {
+      await store.addContact(bob.payload.publicKey)
+      const info = await importPublicKey(await malloryKey())
+      expect((await store.recipientStatus(['bob@example.com']))['bob@example.com'].candidates).toHaveLength(1)
+
+      await store.addContact(info.publicKey)
+
+      const status = await store.recipientStatus(['bob@example.com'])
+      expect(status['bob@example.com'].candidates.map((key) => key.fingerprint).sort()).toEqual([bob.payload.fingerprint, info.fingerprint].sort())
+    })
+
+    it('is not reported when no address is shared', async () => {
+      await store.addContact(bob.payload.publicKey)
+
+      expect(await store.sharedAddressesFor(await importPublicKey(carol.payload.publicKey))).toEqual([])
+    })
+
+    it('is not reported for a key that is stored already', async () => {
+      await store.addContact(bob.payload.publicKey)
+
+      expect(await store.sharedAddressesFor(await importPublicKey(bob.payload.publicKey))).toEqual([])
+    })
+
+    it('counts the user\'s own key', async () => {
+      const alice = await createAlice()
+      const { privateKey } = await openpgp.generateKey({
+        userIDs: [{ name: 'Mallory', email: 'mallory@evil.example' }, { name: 'Alice', email: 'alice@example.com' }],
+        type: 'ecc',
+        curve: 'curve25519Legacy',
+        format: 'object',
+      })
+
+      expect(await store.sharedAddressesFor(await importPublicKey(privateKey.toPublic().armor()))).toEqual([
+        { email: 'alice@example.com', keys: [{ fingerprint: alice.fingerprint, kind: 'own' }] },
+      ])
+    })
+
+    it('stops being reported once the other key is removed', async () => {
+      await store.addContact(bob.payload.publicKey)
+      const info = await importPublicKey(await malloryKey())
+      expect(await store.sharedAddressesFor(info)).toHaveLength(1)
+
+      await store.removeKey(store.contacts[0].keyId)
+
+      expect(await store.sharedAddressesFor(info)).toEqual([])
     })
   })
 

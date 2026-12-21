@@ -181,6 +181,58 @@ export function shortKeyId(fingerprint) {
   return String(fingerprint || '').replace(/\s+/g, '').toUpperCase().slice(-16)
 }
 
+const fingerprintId = (value) => String(value ?? '').replace(/\s+/g, '').toUpperCase()
+
+/**
+ * Which keys carry each address: lower-cased address → the keys, each once, as
+ * `{ fingerprint, kind }`. Built once for a whole list, so that asking about
+ * every key in it (`sharedAddresses`) stays linear in the number of addresses.
+ *
+ * @param {Array<{ fingerprint: string, kind?: string, emails: string[] }>} stored
+ */
+export function addressOwners(stored) {
+  const owners = new Map()
+  for (const key of stored || []) {
+    const fingerprint = fingerprintId(key?.fingerprint)
+    if (!fingerprint) continue
+    for (const raw of key.emails || []) {
+      const email = normalizeKeyEmail(raw)
+      if (!email) continue
+      const list = owners.get(email) || []
+      if (!list.some((owner) => owner.fingerprint === fingerprint)) list.push({ fingerprint, kind: key.kind || '' })
+      owners.set(email, list)
+    }
+  }
+  return owners
+}
+
+/**
+ * The addresses of a key that other keys carry as well (review L1).
+ *
+ * Mail to an address is encrypted to every usable key that carries it, and any
+ * of those keys can sign as it. A key that claims an address another stored key
+ * already has is how one person's key ends up under someone else's name, so the
+ * user is shown it before the key is added and in the key manager afterwards.
+ *
+ * @param {string[]} emails the key's own addresses
+ * @param {string} fingerprint the key's fingerprint: a stored copy of the same
+ *   key is not "another key"
+ * @param {Map<string, Array<{ fingerprint: string, kind: string }>>} owners see `addressOwners`
+ * @returns {Array<{ email: string, keys: Array<{ fingerprint: string, kind: string }> }>}
+ *   one entry per shared address, in the order of `emails`
+ */
+export function sharedAddresses(emails, fingerprint, owners) {
+  const self = fingerprintId(fingerprint)
+  const shared = []
+  for (const raw of emails || []) {
+    const email = normalizeKeyEmail(raw)
+    if (!email || shared.some((entry) => entry.email === email)) continue
+    const others = (owners?.get(email) || []).filter((owner) => owner.fingerprint !== self)
+    if (others.length) shared.push({ email, keys: others })
+  }
+  return shared
+}
+
 const CURVE_LABEL = {
   ed25519Legacy: 'Ed25519',
   curve25519Legacy: 'Curve25519',

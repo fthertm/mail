@@ -44,8 +44,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
 import { usePgpStore } from '@/store/pgp.js'
-import { allRecipientAddresses, recipientProblems } from '@/utils/pgp-compose.js'
-import { recipientProblemText } from '@/utils/pgp-ui.js'
+import { allRecipientAddresses, recipientMultiKeys, recipientProblems } from '@/utils/pgp-compose.js'
+import { manyKeysText, recipientProblemText } from '@/utils/pgp-ui.js'
 import AddContactDialog from '@/components/pgp-keys/add-contact-dialog.vue'
 
 defineOptions({ name: 'PgpComposeBar' })
@@ -72,8 +72,8 @@ const store = usePgpStore()
 const loadFailed = ref(false)
 const addOpen = ref(false)
 const addEmail = ref('')
-// What the last recipient check found.
-const check = ref({ state: 'idle', problems: [], total: 0 })
+// What the last recipient check found. `multi`: recipients with more than one key.
+const check = ref({ state: 'idle', problems: [], multi: [], total: 0 })
 
 store.load().catch(() => {
   loadFailed.value = true
@@ -95,17 +95,17 @@ async function runCheck() {
   const current = ++attempt
   const emails = recipients.value
   if (!emails.length) {
-    check.value = { state: 'idle', problems: [], total: 0 }
+    check.value = { state: 'idle', problems: [], multi: [], total: 0 }
     return
   }
   check.value = { ...check.value, state: 'checking' }
   try {
     const status = await store.recipientStatus(emails)
     if (current !== attempt) return
-    check.value = { state: 'done', problems: recipientProblems(status), total: emails.length }
+    check.value = { state: 'done', problems: recipientProblems(status), multi: recipientMultiKeys(status), total: emails.length }
   } catch {
     if (current !== attempt) return
-    check.value = { state: 'failed', problems: [], total: emails.length }
+    check.value = { state: 'failed', problems: [], multi: [], total: emails.length }
   }
 }
 
@@ -113,7 +113,7 @@ function scheduleCheck() {
   clearTimeout(timer)
   if (!props.modelValue.encrypt) {
     attempt += 1 // drop a check that is still running
-    check.value = { state: 'idle', problems: [], total: 0 }
+    check.value = { state: 'idle', problems: [], multi: [], total: 0 }
     return
   }
   timer = setTimeout(runCheck, 350)
@@ -147,7 +147,7 @@ const message = computed(() => {
   }
   if (!props.modelValue.encrypt) return { tone: 'ok', icon: 'solar:verified-check-linear', text: t('pgpSignOnlyNote') }
 
-  const { state, problems, total } = check.value
+  const { state, problems, multi, total } = check.value
   if (state === 'idle') return { tone: 'muted', icon: 'solar:lock-keyhole-linear', text: t('pgpNoRecipientsYet') }
   if (state === 'checking') return { tone: 'muted', icon: 'solar:lock-keyhole-linear', text: t('pgpChecking') }
   if (state === 'failed') return { tone: 'warning', icon: 'solar:danger-triangle-linear', text: t('pgpErrServerFailed') }
@@ -157,6 +157,15 @@ const message = computed(() => {
       icon: 'solar:danger-triangle-linear',
       text: recipientProblemText(problems[0], t) + (problems.length > 1 ? ` (+${problems.length - 1})` : ''),
       addFor: problems[0].email,
+    }
+  }
+  // Every key of such a recipient gets the message, so it is said here, with the
+  // keys, before Send asks (review L1).
+  if (multi.length) {
+    return {
+      tone: 'warning',
+      icon: 'solar:danger-triangle-linear',
+      text: manyKeysText(multi[0], t) + (multi.length > 1 ? ` (+${multi.length - 1})` : ''),
     }
   }
   return { tone: 'ok', icon: 'solar:verified-check-linear', text: t('pgpRecipientsReady', { count: total }) }

@@ -3,6 +3,7 @@ import { addPgpKey, deletePgpKey, exportPgpKey, listOwnPgpKeys, listPgpKeys, loo
 import {
   PGP_ERROR,
   PgpError,
+  addressOwners,
   changeKeyPassphrase,
   decryptMessage,
   encryptionVerdict,
@@ -13,6 +14,7 @@ import {
   normalizeKeyEmail,
   readStoredKey,
   selectKeysForMessage,
+  sharedAddresses,
   toKeyPayload,
   unlockOwnKey,
   verifyCleartext,
@@ -390,6 +392,19 @@ export const usePgpStore = defineStore('pgp', {
       lookupCache.clear()
       await this.load(true)
       return info
+    },
+
+    /**
+     * The addresses of `info` (a key about to be added, from `importPublicKey`)
+     * that keys already in the directory carry too, and which keys (review L1).
+     * Own keys count. Read the way a lookup for sending is, so what is reported
+     * is what would be used; the same key stored already is not reported.
+     *
+     * @returns {Promise<Array<{ email: string, keys: Array<{ fingerprint: string, kind: string }> }>>}
+     */
+    async sharedAddressesFor(info) {
+      const found = await this.lookupKeys(info.emails)
+      return sharedAddresses(info.emails, info.fingerprint, addressOwners(Object.values(found).flat()))
     },
 
     /** Remove a key from the directory (own keys lose their only backup). */

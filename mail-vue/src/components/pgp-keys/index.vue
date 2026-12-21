@@ -36,6 +36,7 @@
             <span class="settings-row-title pgp-title" :title="key.emails.join(', ')">{{ key.emails.join(', ') }}</span>
             <small class="pgp-fingerprint" :title="$t('pgpFingerprint')">{{ formatFingerprint(key.fingerprint) }}</small>
             <small>{{ keyMeta(key) }}</small>
+            <small v-if="sharedLine(key)" class="pgp-shared">{{ sharedLine(key) }}</small>
           </div>
           <span
             v-for="badge in badges(key)"
@@ -123,6 +124,7 @@
             <small v-else-if="key.fingerprint" class="pgp-fingerprint" :title="$t('pgpFingerprint')">{{ formatFingerprint(key.fingerprint) }}</small>
             <small v-if="PROBLEM_TEXT[key.status]" class="pgp-problem">{{ $t(PROBLEM_TEXT[key.status]) }}</small>
             <small v-else-if="key.notCarried.length" class="pgp-problem">{{ $t('pgpKeyNotCarried', { emails: key.notCarried.join(', ') }) }}</small>
+            <small v-if="sharedLine(key)" class="pgp-shared">{{ sharedLine(key) }}</small>
             <small>{{ $t('pgpAddedOn', { date: formatDateTime(key.createTime) }) }}</small>
           </div>
           <span v-if="isProblem(key)" class="pgp-badge is-danger">{{ $t('pgpKeyNotUsed') }}</span>
@@ -163,13 +165,13 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
 import { ElMessageBox } from 'element-plus'
 import { usePgpStore } from '@/store/pgp.js'
-import { describePublicKey, formatFingerprint } from '@/utils/pgp.js'
-import { downloadTextFile, isCancelled, keyFileName, pgpErrorMessage } from '@/utils/pgp-ui.js'
+import { addressOwners, describePublicKey, formatFingerprint, sharedAddresses } from '@/utils/pgp.js'
+import { downloadTextFile, isCancelled, keyFileName, pgpErrorMessage, sharedAddressSummary } from '@/utils/pgp-ui.js'
 import { formatDateTime } from '@/utils/day.js'
 import AddContactDialog from './add-contact-dialog.vue'
 import ChangePassphraseDialog from './change-passphrase-dialog.vue'
@@ -188,6 +190,16 @@ const PROBLEM_TEXT = {
   missing: 'pgpKeyProblemMissing',
 }
 const isProblem = (key) => key.status in PROBLEM_TEXT
+
+// The addresses each key shares with another key, by row (review L1): mail to
+// one of them goes to every key that carries it. Own keys, and contacts whose
+// key was read and is the one the row claims: the rows the store would use.
+const sharedByKey = computed(() => {
+  const keys = [...store.ownKeys, ...store.contacts.filter((row) => row.status === 'ok')]
+  const owners = addressOwners(keys)
+  return new Map(keys.map((key) => [key.keyId, sharedAddresses(key.emails, key.fingerprint, owners)]))
+})
+const sharedLine = (key) => sharedAddressSummary(sharedByKey.value.get(key.keyId), t)
 
 const loadError = ref('')
 const createOpen = ref(false)
@@ -380,6 +392,7 @@ const removeContact = (key) => remove(key, t('pgpDeleteContactConfirm', { emails
 }
 .pgp-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pgp-copy small.pgp-problem { color: var(--el-color-danger); }
+.pgp-copy small.pgp-shared { color: var(--el-color-warning); }
 .pgp-fingerprint {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   letter-spacing: 0.02em;

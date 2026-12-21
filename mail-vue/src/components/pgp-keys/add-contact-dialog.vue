@@ -53,6 +53,16 @@
       <p v-if="mismatch" class="pgp-dialog-warning">
         <Icon icon="solar:danger-triangle-linear" width="16" height="16" /> {{ $t('pgpKeyMismatchNote', { email }) }}
       </p>
+      <!-- Addresses of this key that keys already stored carry too: the key would be used for them as well. -->
+      <div v-if="overlapLines.length" class="pgp-dialog-warning" role="alert">
+        <Icon icon="solar:danger-triangle-linear" width="16" height="16" />
+        <div>
+          <p class="pgp-overlap-note">{{ $t('pgpOverlapNote') }}</p>
+          <ul class="pgp-overlap-list">
+            <li v-for="line in overlapLines" :key="line">{{ line }}</li>
+          </ul>
+        </div>
+      </div>
       <p class="pgp-dialog-note">
         <Icon icon="solar:shield-warning-linear" width="16" height="16" /> {{ $t('pgpVerifyFingerprintNote') }}
       </p>
@@ -74,7 +84,7 @@ import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
 import { usePgpStore } from '@/store/pgp.js'
 import { formatFingerprint, importPublicKey, normalizeKeyEmail } from '@/utils/pgp.js'
-import { pgpErrorMessage, readKeyFile } from '@/utils/pgp-ui.js'
+import { pgpErrorMessage, readKeyFile, sharedAddressLines } from '@/utils/pgp-ui.js'
 import { formatDateTime } from '@/utils/day.js'
 
 defineOptions({ name: 'PgpAddContactDialog' })
@@ -91,6 +101,8 @@ const store = usePgpStore()
 
 const armored = ref('')
 const info = ref(null)
+// Addresses of the key under review that keys already stored carry as well.
+const overlaps = ref([])
 const error = ref('')
 const busy = ref(false)
 const fileInput = ref(null)
@@ -100,6 +112,8 @@ const visible = computed({
   set: (open) => emit('update:modelValue', open),
 })
 
+const overlapLines = computed(() => sharedAddressLines(overlaps.value, t))
+
 const mismatch = computed(() => {
   const wanted = normalizeKeyEmail(props.email)
   return Boolean(wanted && info.value && !info.value.emails.includes(wanted))
@@ -108,6 +122,7 @@ const mismatch = computed(() => {
 function reset() {
   armored.value = ''
   info.value = null
+  overlaps.value = []
   error.value = ''
   busy.value = false
   if (fileInput.value) fileInput.value.value = ''
@@ -130,7 +145,11 @@ async function review() {
   busy.value = true
   error.value = ''
   try {
-    info.value = await importPublicKey(armored.value)
+    const reviewed = await importPublicKey(armored.value)
+    // Looked up before the user decides, so a key that claims another contact's
+    // address is never added without being shown (review L1).
+    overlaps.value = await store.sharedAddressesFor(reviewed)
+    info.value = reviewed
   } catch (caught) {
     error.value = pgpErrorMessage(caught, t)
   } finally {
@@ -195,5 +214,13 @@ async function add() {
   svg { flex: 0 0 auto; margin-top: 2px; }
 }
 .pgp-dialog-warning { color: var(--el-color-warning); }
+.pgp-overlap-note { margin: 0 0 4px; }
+.pgp-overlap-list {
+  margin: 0;
+  padding-left: 18px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .pgp-dialog-note { color: var(--nm-text-muted); }
 </style>

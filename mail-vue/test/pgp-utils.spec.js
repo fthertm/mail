@@ -11,6 +11,7 @@ import {
   PGP_MAX_TEXT_BYTES,
   PgpError,
   SIGNATURE_STATUS,
+  addressOwners,
   changeKeyPassphrase,
   checkEncryptionKey,
   decryptMessage,
@@ -27,6 +28,7 @@ import {
   loadOpenPgp,
   readStoredKey,
   selectKeysForMessage,
+  sharedAddresses,
   shortKeyId,
   signText,
   unlockOwnKey,
@@ -85,6 +87,106 @@ describe('small helpers', () => {
     expect(formatFingerprint('abcd1234abcd1234')).toBe('ABCD 1234 ABCD 1234')
     expect(formatFingerprint('ABCD 1234')).toBe('ABCD 1234')
     expect(shortKeyId('0123456789abcdef0123456789abcdef01234567')).toBe('89ABCDEF01234567')
+  })
+})
+
+// Review L1: a key can carry an address that another key carries too.
+describe('addressOwners and sharedAddresses', () => {
+  const alice = { fingerprint: 'AAAA 1111', kind: 'own', emails: ['alice@example.com'] }
+  const bob = { fingerprint: 'BBBB2222', kind: 'contact', emails: ['bob@example.com', 'Bobby@Example.com'] }
+  const mallory = { fingerprint: 'cccc3333', kind: 'contact', emails: ['mallory@evil.example', 'BOB@example.com'] }
+  const stored = [alice, bob, mallory]
+
+  it('lists, for each address, the keys that carry it', () => {
+    const owners = addressOwners(stored)
+
+    expect(owners.get('bob@example.com')).toEqual([
+      { fingerprint: 'BBBB2222', kind: 'contact' },
+      { fingerprint: 'CCCC3333', kind: 'contact' },
+    ])
+    expect(owners.get('bobby@example.com')).toEqual([{ fingerprint: 'BBBB2222', kind: 'contact' }])
+    expect(owners.get('alice@example.com')).toEqual([{ fingerprint: 'AAAA1111', kind: 'own' }])
+    expect(owners.has('nobody@example.com')).toBe(false)
+  })
+
+  it('reports the addresses of a key that another key carries, in the key\'s own order', () => {
+    const owners = addressOwners(stored)
+
+    expect(sharedAddresses(['mallory@evil.example', 'bob@example.com'], 'CCCC3333', owners)).toEqual([
+      { email: 'bob@example.com', keys: [{ fingerprint: 'BBBB2222', kind: 'contact' }] },
+    ])
+    expect(sharedAddresses(['bob@example.com', 'bobby@example.com'], 'BBBB2222', owners)).toEqual([
+      { email: 'bob@example.com', keys: [{ fingerprint: 'CCCC3333', kind: 'contact' }] },
+    ])
+  })
+
+  it('names every other key when more than one carries the address', () => {
+    expect(sharedAddresses(['bob@example.com'], 'DDDD4444', addressOwners(stored))).toEqual([
+      {
+        email: 'bob@example.com',
+        keys: [
+          { fingerprint: 'BBBB2222', kind: 'contact' },
+          { fingerprint: 'CCCC3333', kind: 'contact' },
+        ],
+      },
+    ])
+  })
+
+  it('says nothing about an address only this key carries', () => {
+    expect(sharedAddresses(['carol@example.net'], 'DDDD4444', addressOwners(stored))).toEqual([])
+    expect(sharedAddresses(['alice@example.com'], 'DDDD4444', addressOwners([bob, mallory]))).toEqual([])
+  })
+
+  it('does not count a stored copy of the same key as another key', () => {
+    const owners = addressOwners(stored)
+
+    expect(sharedAddresses(['alice@example.com'], 'AAAA1111', owners)).toEqual([])
+    expect(sharedAddresses(['alice@example.com'], 'aaaa 1111', owners)).toEqual([])
+  })
+
+  it('counts an own key like any other, and keeps its kind', () => {
+    expect(sharedAddresses(['alice@example.com'], 'EEEE5555', addressOwners(stored))).toEqual([
+      { email: 'alice@example.com', keys: [{ fingerprint: 'AAAA1111', kind: 'own' }] },
+    ])
+  })
+
+  it('compares addresses without regard to case and lists a repeated one once', () => {
+    const owners = addressOwners(stored)
+
+    const shared = sharedAddresses(['Bob@Example.com', 'bob@example.com', ' bob@example.com '], 'DDDD4444', owners)
+    expect(shared.map((entry) => entry.email)).toEqual(['bob@example.com'])
+  })
+
+  it('lists a key once for an address even if the list repeats it', () => {
+    const twice = { fingerprint: 'FFFF6666', kind: 'contact', emails: ['x@example.com', 'X@example.com'] }
+
+    expect(addressOwners([twice, twice]).get('x@example.com')).toEqual([{ fingerprint: 'FFFF6666', kind: 'contact' }])
+  })
+
+  it('skips rows with no fingerprint or no addresses, and tolerates missing input', () => {
+    const owners = addressOwners([{ fingerprint: '', emails: ['bob@example.com'] }, { fingerprint: 'GGGG7777' }, null, undefined])
+
+    expect(owners.size).toBe(0)
+    expect(addressOwners(undefined).size).toBe(0)
+    expect(sharedAddresses(undefined, 'AAAA', undefined)).toEqual([])
+    expect(sharedAddresses(['bob@example.com'], 'AAAA', undefined)).toEqual([])
+  })
+
+  it('answers for every key of a long list in one pass', () => {
+    // The key manager asks for each row; a scan of the whole list per row would take minutes.
+    const keys = Array.from({ length: 3000 }, (_, index) => ({
+      fingerprint: index.toString(16).padStart(40, '0'),
+      kind: 'contact',
+      emails: [...Array.from({ length: 20 }, (_, slot) => `user${index}-${slot}@example.com`), `pair${Math.floor(index / 2)}@example.com`],
+    }))
+
+    const started = performance.now()
+    const owners = addressOwners(keys)
+    const answers = keys.map((key) => sharedAddresses(key.emails, key.fingerprint, owners))
+    const elapsed = performance.now() - started
+
+    expect(answers.every((shared) => shared.length === 1 && shared[0].keys.length === 1)).toBe(true)
+    expect(elapsed).toBeLessThan(2000)
   })
 })
 

@@ -1,8 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import en from '../src/i18n/en.js'
-import { PGP_ERROR, PgpError } from '../src/utils/pgp.js'
+import { PGP_ERROR, PgpError, formatFingerprint, shortKeyId } from '../src/utils/pgp.js'
 import { ATTACHMENT_TRUST, attachmentWarning } from '../src/utils/pgp-reader.js'
-import { attachmentTrustLine, pgpErrorMessage, recipientProblemText } from '../src/utils/pgp-ui.js'
+import {
+  attachmentTrustLine,
+  manyKeysText,
+  pgpErrorMessage,
+  recipientProblemText,
+  sharedAddressLines,
+  sharedAddressSummary,
+} from '../src/utils/pgp-ui.js'
 
 /**
  * Guards the PGP strings: a key the UI asks for must exist (a missing key is
@@ -131,5 +138,63 @@ describe('PGP strings', () => {
       expect(translate(key, { name: 'invoice.pdf' }), key).toContain('invoice.pdf')
       expect(translate(key, { name: 'invoice.pdf' }), key).not.toMatch(PLACEHOLDER)
     }
+  })
+})
+
+// Review L1: what the import dialog, the key manager and the composer say when
+// keys carry the same address.
+describe('texts about keys that share an address', () => {
+  const bob = 'B'.repeat(40)
+  const mallory = 'C'.repeat(40)
+  const clean = (text) => {
+    expect(text).not.toMatch(PLACEHOLDER)
+    expect(text).not.toContain('MISSING:')
+    return text
+  }
+
+  it('names the address and each other key in full for the import dialog', () => {
+    const lines = sharedAddressLines(
+      [
+        { email: 'bob@example.com', keys: [{ fingerprint: bob, kind: 'contact' }, { fingerprint: mallory, kind: 'own' }] },
+        { email: 'bobby@example.com', keys: [{ fingerprint: bob, kind: 'contact' }] },
+      ],
+      translate,
+    )
+
+    expect(lines).toHaveLength(2)
+    expect(clean(lines[0])).toContain('bob@example.com')
+    expect(lines[0]).toContain(formatFingerprint(bob))
+    expect(lines[0]).toContain(formatFingerprint(mallory))
+    expect(lines[0]).toContain(en.pgpContactKeyShort)
+    expect(lines[0]).toContain(en.pgpOwnKeyShort)
+    expect(clean(lines[1])).toContain('bobby@example.com')
+    expect(sharedAddressLines([], translate)).toEqual([])
+    expect(sharedAddressLines(undefined, translate)).toEqual([])
+  })
+
+  it('gives the key manager a short line: key IDs, a few addresses, a count of the rest', () => {
+    expect(sharedAddressSummary([], translate)).toBe('')
+    expect(sharedAddressSummary(undefined, translate)).toBe('')
+
+    const one = clean(sharedAddressSummary([{ email: 'bob@example.com', keys: [{ fingerprint: bob, kind: 'contact' }] }], translate))
+    expect(one).toContain('bob@example.com')
+    expect(one).toContain(shortKeyId(bob))
+    expect(one).not.toContain(bob)
+
+    const many = Array.from({ length: 5 }, (_, index) => ({ email: `user${index}@example.com`, keys: [{ fingerprint: bob, kind: 'contact' }] }))
+    const line = clean(sharedAddressSummary(many, translate))
+    expect(line).toContain('user0@example.com')
+    expect(line).toContain('user2@example.com')
+    expect(line).not.toContain('user3@example.com')
+    expect(line).toContain('+2')
+  })
+
+  it('tells the composer which keys a recipient has', () => {
+    const text = clean(manyKeysText({ email: 'bob@example.com', keys: [{ fingerprint: bob }, { fingerprint: mallory }] }, translate))
+
+    expect(text).toContain('bob@example.com')
+    expect(text).toContain('2 keys')
+    expect(text).toContain(shortKeyId(bob))
+    expect(text).toContain(shortKeyId(mallory))
   })
 })

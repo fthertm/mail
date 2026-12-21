@@ -2,7 +2,7 @@
  * Small helpers shared by the PGP screens (key manager, composer, reader):
  * turning errors into sentences, and getting key files in and out of the page.
  */
-import { PGP_ERROR, PGP_MIN_PASSPHRASE_LENGTH, PgpError } from '@/utils/pgp.js'
+import { PGP_ERROR, PGP_MIN_PASSPHRASE_LENGTH, PgpError, formatFingerprint, shortKeyId } from '@/utils/pgp.js'
 import { ATTACHMENT_TRUST } from '@/utils/pgp-reader.js'
 
 /** A key file (a few KB) is never larger than this; refuse anything else before reading it. */
@@ -14,6 +14,46 @@ export function recipientProblemText(problem, t) {
     return t('pgpRecipientUnusable', { email: problem.email, reason: t(problem.reason) })
   }
   return t('pgpRecipientMissing', { email: problem?.email || '' })
+}
+
+/** At most this many shared addresses are spelled out in one line; the rest are counted. */
+const MAX_SHARED_LISTED = 3
+
+const keyKindText = (kind, t) => t(kind === 'own' ? 'pgpOwnKeyShort' : 'pgpContactKeyShort')
+
+/**
+ * What the import dialog says about the addresses of a new key that stored keys
+ * carry too, one line per address (see `sharedAddresses`): the address, and each
+ * other key by its full fingerprint, so it can be compared with the one being added.
+ *
+ * @param {Array<{ email: string, keys: Array<{ fingerprint: string, kind: string }> }>} shared
+ * @param {(key: string, params?: object) => string} t the vue-i18n translate function
+ * @returns {string[]}
+ */
+export function sharedAddressLines(shared, t) {
+  return (shared || []).map(({ email, keys }) =>
+    t('pgpOverlapLine', {
+      email,
+      keys: keys.map((key) => `${formatFingerprint(key.fingerprint)} (${keyKindText(key.kind, t)})`).join(', '),
+    }),
+  )
+}
+
+/**
+ * The line under a key in the key manager when other keys carry its addresses:
+ * each address with the long key IDs of the other keys, at most a few addresses.
+ * Empty when nothing is shared.
+ */
+export function sharedAddressSummary(shared, t) {
+  if (!shared?.length) return ''
+  const listed = shared.slice(0, MAX_SHARED_LISTED).map(({ email, keys }) => `${email} (${keys.map((key) => shortKeyId(key.fingerprint)).join(', ')})`)
+  const more = shared.length - listed.length
+  return t('pgpKeyShared', { list: listed.join('; ') + (more > 0 ? `; +${more}` : '') })
+}
+
+/** The composer's line for a recipient that has several keys: which keys, and that all get the message. */
+export function manyKeysText({ email, keys }, t) {
+  return t('pgpRecipientManyKeys', { email, count: keys.length, keys: keys.map((key) => shortKeyId(key.fingerprint)).join(', ') })
 }
 
 /**

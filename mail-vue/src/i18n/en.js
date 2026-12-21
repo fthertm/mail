@@ -746,6 +746,7 @@ const en = {
     pgpErrKeyProtection: 'This key uses a passphrase protection that is not supported here (Argon2). Export it again with standard passphrase protection, then import it.',
     pgpErrKeyNoSecret: 'This private key holds no secret material. It may be a stub or a smartcard key.',
     pgpErrKeyMismatch: 'The stored key does not match the fingerprint it is listed under, so it was not used. Delete it and add the key again.',
+    pgpErrKeyTooLarge: 'This key is too large to store. Remove photos and extra user IDs from it, then add it again.',
     pgpErrKeyProtectFailed: 'The key could not be protected with the passphrase.',
     pgpErrKeyUnlockFailed: 'The key could not be unlocked.',
     pgpErrKeyLocked: 'Your key is locked. Unlock it with your passphrase first.',

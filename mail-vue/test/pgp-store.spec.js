@@ -3,7 +3,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { usePgpStore } from '@/store/pgp.js'
-import { PGP_ERROR, PgpError, SIGNATURE_STATUS, encryptBytes, encryptText, generateOwnKey, loadOpenPgp, signText } from '@/utils/pgp.js'
+import { PGP_ERROR, PGP_MAX_PUBLIC_KEY_CHARS, PgpError, SIGNATURE_STATUS, encryptBytes, encryptText, generateOwnKey, loadOpenPgp, signText } from '@/utils/pgp.js'
 import { resetUserScopedCaches } from '@/utils/user-scoped-cache.js'
 
 // An in-memory stand-in for the Worker's /pgp routes, with the same contract:
@@ -338,6 +338,56 @@ describe('contacts and recipients', () => {
   it('never uploads a private key as a contact', async () => {
     await expectCode(store.addContact(carol.payload.privateKey), PGP_ERROR.KEY_NOT_PUBLIC)
     expect(server.calls.add).toBe(0)
+  })
+
+  // Review M6: the Worker takes at most PGP_MAX_PUBLIC_KEY_CHARS per key.
+  describe('the size of a key', () => {
+    /** A key for Carol's address with `count` more identities: a user ID and its certification each. */
+    async function withIdentities(count) {
+      const { privateKey } = await openpgp.generateKey({
+        userIDs: [
+          { name: 'Carol', email: 'carol@example.net' },
+          ...Array.from({ length: count }, (_, index) => ({ name: `Alias ${index}`, email: `alias${index}@example.net` })),
+        ],
+        type: 'ecc',
+        curve: 'curve25519Legacy',
+        format: 'object',
+      })
+      return privateKey.toPublic().armor()
+    }
+
+    it('drops third-party certifications before it uploads, so a heavily signed key stays small', async () => {
+      // What used to make keys large: Carol's key with 900 certifications from others.
+      const signer = await generateOwnKey({ name: 'Dave', email: 'dave@example.net', passphrase: PASS })
+      const signed = await (await openpgp.readKey({ armoredKey: carol.payload.publicKey })).signAllUsers([signer.unlocked])
+      const certification = signed.users[0].otherCertifications[0]
+      signed.users[0].otherCertifications = Array.from({ length: 900 }, () => certification)
+      const heavy = signed.armor()
+      expect(heavy.length).toBeGreaterThan(PGP_MAX_PUBLIC_KEY_CHARS)
+
+      await store.addContact(heavy)
+      expect(server.rows).toHaveLength(1)
+      expect(server.rows[0].publicKey.length).toBeLessThan(5_000)
+    })
+
+    it('turns away a key that is large for another reason, before it is uploaded', async () => {
+      const wide = await withIdentities(300)
+      expect(wide.length).toBeGreaterThan(PGP_MAX_PUBLIC_KEY_CHARS)
+
+      await expectCode(store.addContact(wide), PGP_ERROR.KEY_TOO_LARGE)
+      expect(server.calls.add).toBe(0)
+      expect(server.rows).toEqual([])
+    })
+
+    it('still takes a key with a great many identities while it fits', async () => {
+      const wide = await withIdentities(150)
+      expect(wide.length).toBeGreaterThan(40_000)
+      expect(wide.length).toBeLessThan(PGP_MAX_PUBLIC_KEY_CHARS)
+
+      await store.addContact(wide)
+      expect(server.calls.add).toBe(1)
+      expect(server.rows[0].publicKey.length).toBeLessThanOrEqual(PGP_MAX_PUBLIC_KEY_CHARS)
+    })
   })
 
   it('removes a contact', async () => {

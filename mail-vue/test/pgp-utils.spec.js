@@ -7,6 +7,7 @@ import {
   PGP_ERROR,
   PGP_MAX_FILE_BYTES,
   PGP_MAX_KEY_EMAILS,
+  PGP_MAX_PUBLIC_KEY_CHARS,
   PGP_MAX_TEXT_BYTES,
   PgpError,
   SIGNATURE_STATUS,
@@ -32,6 +33,7 @@ import {
   verifyCleartext,
   wipeUnlockedKey,
   wrapLongLines,
+  toKeyPayload,
 } from '@/utils/pgp.js'
 import { PGP_MAX_BODY_BYTES } from '@/utils/pgp-compose.js'
 
@@ -432,6 +434,44 @@ describe('describePublicKey and importPublicKey', () => {
     const nameless = await rawKey({ userIDs: [{ name: 'No Mail' }] })
     await expectCode(importPublicKey(nameless.publicKey.armor()), PGP_ERROR.KEY_NO_EMAIL)
   })
+})
+
+// Review M6: the Worker refuses a public key above its per-key cap, so the client says so
+// first, with something the user can act on, instead of a failed request to retry.
+describe('toKeyPayload and the size of a key', () => {
+  const info = (publicKey) => ({ fingerprint: 'AB'.repeat(20), emails: ['a@example.com'], publicKey })
+
+  it('carries what the Worker needs, and the private backup only for an own key', () => {
+    expect(toKeyPayload(info('PUBLIC'), 'contact', 'PRIVATE')).toEqual({
+      kind: 'contact',
+      fingerprint: 'AB'.repeat(20),
+      emails: ['a@example.com'],
+      publicKey: 'PUBLIC',
+    })
+    expect(toKeyPayload(info('PUBLIC'), 'own', 'PRIVATE')).toMatchObject({ kind: 'own', privateKey: 'PRIVATE' })
+  })
+
+  it('takes a public key up to the Worker\'s cap and refuses one character more', () => {
+    expect(toKeyPayload(info('A'.repeat(PGP_MAX_PUBLIC_KEY_CHARS)), 'contact').publicKey).toHaveLength(PGP_MAX_PUBLIC_KEY_CHARS)
+    for (const kind of ['contact', 'own']) {
+      let error
+      try {
+        toKeyPayload(info('A'.repeat(PGP_MAX_PUBLIC_KEY_CHARS + 1)), kind, 'PRIVATE')
+      } catch (caught) {
+        error = caught
+      }
+      expect(error, kind).toBeInstanceOf(PgpError)
+      expect(error.code, kind).toBe(PGP_ERROR.KEY_TOO_LARGE)
+    }
+  })
+
+  it('leaves real keys far below the cap', async () => {
+    const many = await rawKey({ userIDs: Array.from({ length: PGP_MAX_KEY_EMAILS }, (_, i) => ({ email: `user${i}@example.com` })) })
+    const rsa = await rawKey({ type: 'rsa', rsaBits: 2048, curve: undefined })
+    for (const key of [alice.payload.publicKey, many.publicKey.armor(), rsa.publicKey.armor()]) {
+      expect(key.length).toBeLessThan(PGP_MAX_PUBLIC_KEY_CHARS / 4)
+    }
+  }, 60_000)
 })
 
 describe('checkEncryptionKey', () => {

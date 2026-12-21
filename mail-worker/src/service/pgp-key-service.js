@@ -133,6 +133,28 @@ function parseKeyId(value) {
 	return keyId;
 }
 
+// What one row adds to the account's total (PGP_LIMITS.MAX_USER_KEY_BYTES): the
+// armored keys and the address list. Armor is printable ASCII, so characters are
+// bytes.
+const ROW_BYTES = 'length(public_key) + length(private_key) + length(emails)';
+
+/**
+ * Say why `add` stored nothing, and fail with it.
+ *
+ * The write refused the key as one statement; this only picks the message, so it
+ * may read the table afterwards: whatever it finds, the key was not stored.
+ */
+async function explainRefusal(db, userId, input, limit) {
+	const found = await db
+		.prepare(`SELECT
+				(SELECT kind FROM pgp_key WHERE user_id = ?1 AND fingerprint = ?2) AS kind,
+				(SELECT count(*) FROM pgp_key WHERE user_id = ?1 AND kind = ?3) AS total`)
+		.bind(userId, input.fingerprint, input.kind).first();
+	if (found.kind && found.kind !== input.kind) fail('This key is already stored with a different role', 409);
+	if (!found.kind && found.total >= limit) fail('PGP key limit reached', 409);
+	fail('PGP key storage limit reached', 409);
+}
+
 const pgpKeyService = {
 	KIND,
 
@@ -183,34 +205,35 @@ const pgpKeyService = {
 	 * Re-adding the same fingerprint in the same role updates it: a contact
 	 * refreshing their key, or the owner re-encrypting the private key under a
 	 * new passphrase. The role of a stored fingerprint never changes.
+	 *
+	 * The limits are checked by the statement that writes the row, not before it:
+	 * a count read in one statement and an insert in the next let parallel adds
+	 * all pass between the two. A new key must fit under the count for its role,
+	 * and every write must leave the account under MAX_USER_KEY_BYTES. A refresh
+	 * replaces its row, so only the growth counts, and it is never turned away
+	 * for the count.
 	 */
 	async add(c, userId, body) {
 		const input = normalizeKeyInput(body);
 		const db = c.env.db;
-
-		const existing = await db
-			.prepare('SELECT kind FROM pgp_key WHERE user_id = ? AND fingerprint = ?')
-			.bind(userId, input.fingerprint).first();
-		if (existing && existing.kind !== input.kind) fail('This key is already stored with a different role', 409);
-
-		if (!existing) {
-			const limit = input.kind === KIND.OWN ? PGP_LIMITS.MAX_OWN_KEYS : PGP_LIMITS.MAX_CONTACT_KEYS;
-			const { total } = await db
-				.prepare('SELECT count(*) AS total FROM pgp_key WHERE user_id = ? AND kind = ?')
-				.bind(userId, input.kind).first();
-			if (total >= limit) fail('PGP key limit reached', 409);
-		}
+		const limit = input.kind === KIND.OWN ? PGP_LIMITS.MAX_OWN_KEYS : PGP_LIMITS.MAX_CONTACT_KEYS;
 
 		const row = await db.prepare(`INSERT INTO pgp_key (user_id, kind, fingerprint, emails, public_key, private_key)
-			VALUES (?, ?, ?, ?, ?, ?)
+			SELECT ?1, ?2, ?3, ?4, ?5, ?6
+			WHERE (SELECT coalesce(sum(${ROW_BYTES}), 0) FROM pgp_key WHERE user_id = ?1 AND fingerprint != ?3)
+					+ length(?4) + length(?5) + length(?6) <= ?7
+				AND (EXISTS (SELECT 1 FROM pgp_key WHERE user_id = ?1 AND fingerprint = ?3)
+					OR (SELECT count(*) FROM pgp_key WHERE user_id = ?1 AND kind = ?2) < ?8)
 			ON CONFLICT(user_id, fingerprint) DO UPDATE SET
 				emails = excluded.emails, public_key = excluded.public_key, private_key = excluded.private_key
 			WHERE pgp_key.kind = excluded.kind
 			RETURNING ${META_COLUMNS}`)
-			.bind(userId, input.kind, input.fingerprint, JSON.stringify(input.emails), input.publicKey, input.privateKey)
+			.bind(
+				userId, input.kind, input.fingerprint, JSON.stringify(input.emails), input.publicKey, input.privateKey,
+				PGP_LIMITS.MAX_USER_KEY_BYTES, limit,
+			)
 			.first();
-		// The conflict branch matched a row of another role (a concurrent add).
-		if (!row) fail('This key is already stored with a different role', 409);
+		if (!row) await explainRefusal(db, userId, input, limit);
 		return toMeta(row);
 	},
 

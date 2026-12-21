@@ -23,6 +23,13 @@ export const PGP_MIN_PASSPHRASE_LENGTH = 10
 /** Mirrors the Worker's per-key address cap (`PGP_LIMITS.MAX_KEY_EMAILS`). */
 export const PGP_MAX_KEY_EMAILS = 20
 
+/**
+ * Mirrors the Worker's cap on an armored public key (`PGP_LIMITS.MAX_PUBLIC_KEY_CHARS`).
+ * A key is 1-7 KiB (third-party certifications are dropped before it is uploaded,
+ * see `describeKey`); only a photo or hundreds of user IDs make one larger.
+ */
+export const PGP_MAX_PUBLIC_KEY_CHARS = 64 * 1024
+
 // Strongest iterated-S2K count RFC 4880 can express (~65 MB hashed per try). The
 // private key is a backup stored server-side, so make guessing it as slow as the
 // format allows. Argon2 would be stronger still, but it needs WebAssembly and
@@ -62,6 +69,7 @@ export const PGP_ERROR = Object.freeze({
   KEY_PROTECTION_UNSUPPORTED: 'pgpErrKeyProtection',
   KEY_NO_SECRET: 'pgpErrKeyNoSecret',
   KEY_MISMATCH: 'pgpErrKeyMismatch',
+  KEY_TOO_LARGE: 'pgpErrKeyTooLarge',
   KEY_PROTECT_FAILED: 'pgpErrKeyProtectFailed',
   KEY_UNLOCK_FAILED: 'pgpErrKeyUnlockFailed',
   KEY_LOCKED: 'pgpErrKeyLocked',
@@ -507,8 +515,14 @@ export async function importPublicKey(input) {
   return info
 }
 
-/** What a `/pgp/add` request carries for a key. */
+/**
+ * What a `/pgp/add` request carries for a key.
+ *
+ * A key the Worker would refuse for its size is refused here, with a message that
+ * says what to do, instead of a failed request the user can only retry.
+ */
 export function toKeyPayload(info, kind, privateKey = '') {
+  if (info.publicKey.length > PGP_MAX_PUBLIC_KEY_CHARS) throw new PgpError(PGP_ERROR.KEY_TOO_LARGE)
   const payload = { kind, fingerprint: info.fingerprint, emails: info.emails, publicKey: info.publicKey }
   if (kind === 'own') payload.privateKey = privateKey
   return payload

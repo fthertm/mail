@@ -226,8 +226,8 @@ importers:
         specifier: ^4.2.0
         version: 4.7.1(pinia@3.0.4(vue@3.5.43))
       postal-mime:
-        specifier: ^2.7.6
-        version: 2.7.6
+        specifier: ^4.2.1
+        version: 4.2.1
       vue:
         specifier: ^3.5.13
         version: 3.5.43
@@ -293,8 +293,8 @@ importers:
         specifier: ^0.18.10
         version: 0.18.13
       postal-mime:
-        specifier: ^2.4.3
-        version: 2.7.6
+        specifier: ^4.2.1
+        version: 4.2.1
       resend:
         specifier: ^6.4.1
         version: 6.32.0
@@ -3595,6 +3595,10 @@ packages:
 
   postal-mime@2.7.6:
     resolution: {integrity: sha512-UUlyE2KlxmvwMGq060onF/VWU3zD6dVW31FwokQ5v26jWd35fbs2MoTFzh+jXnPwAyV2MULMKXcBInGOl5TO6Q==}
+
+  postal-mime@4.2.1:
+    resolution: {integrity: sha512-uFQnu6TPJe5IGzj3ZIjzAYCk7qnVYM3KFvo0JpRFftJKtxJcUSMgTaWsIXDakTKfN71fUULhjNNVbNonim5f0Q==}
+    engines: {node: '>=20'}
 
   postcss@8.5.28:
     resolution: {integrity: sha512-RRuzqDtt5Y9h3quz5hWhK+TPnsmVs6WwSU6LkJMeY4HstUEDuYTG8UJSdawMRzmzAtV+KEoG8N3Qg2qLy5vM/A==}
@@ -7616,6 +7620,8 @@ snapshots:
   possible-typed-array-names@1.1.0: {}
 
   postal-mime@2.7.6: {}
+
+  postal-mime@4.2.1: {}
 
   postcss@8.5.28:
     dependencies:

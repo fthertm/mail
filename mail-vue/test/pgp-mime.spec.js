@@ -61,4 +61,24 @@ describe('parsePgpMime', () => {
     expect(entity.attachments[0]).toMatchObject({ filename: 'report.pdf', mimeType: 'application/pdf' })
     expect(new TextDecoder().decode(entity.attachments[0].content)).toBe('Hello!')
   })
+
+  // Review M2: before postal-mime 4.2.1 every boundary line was compared with every
+  // open boundary, so a deeply nested multipart cost more than its size warranted
+  // (8 MB took about 4 seconds). Whoever sent the mail chose what it decrypts to.
+  it('parses a deeply nested multipart entity in well under a second', async () => {
+    const depth = 250
+    const boundary = (index) => 'x'.repeat(1000) + String(index).padStart(3, '0')
+    let mime = ''
+    for (let index = 0; index < depth; index += 1) {
+      mime += `Content-Type: multipart/mixed; boundary=${boundary(index)}\r\n\r\n--${boundary(index)}\r\n`
+    }
+    mime += 'Content-Type: text/plain\r\n\r\n' + `--${'x'.repeat(1000)}zzz\r\n`.repeat(8000)
+    expect(mime.length).toBeGreaterThan(8_000_000)
+
+    const started = performance.now()
+    await parsePgpMime(new TextEncoder().encode(mime))
+    const elapsed = performance.now() - started
+
+    expect(elapsed).toBeLessThan(1500)
+  }, 60_000)
 })

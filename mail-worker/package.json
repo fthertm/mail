@@ -28,7 +28,7 @@
 		"hono": "4.13.7",
 		"i18next": "^25.3.2",
 		"linkedom": "^0.18.10",
-		"postal-mime": "^2.4.3",
+		"postal-mime": "^4.2.1",
 		"resend": "^6.4.1",
 		"tldts": "7.4.13",
 		"ua-parser-js": "^2.0.3",

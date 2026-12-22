@@ -47,7 +47,11 @@
         <dd>{{ info.expiresAt ? formatDateTime(info.expiresAt) : $t('pgpNeverExpires') }}</dd>
       </dl>
 
-      <p v-if="info.expired" class="pgp-dialog-warning">
+      <!-- Only a key that is stored already gets this far (see `reviewContact`): adding it records the revocation. -->
+      <p v-if="info.revoked" class="pgp-dialog-warning">
+        <Icon icon="solar:danger-triangle-linear" width="16" height="16" /> {{ $t('pgpKeyRevokedNote') }}
+      </p>
+      <p v-else-if="info.expired" class="pgp-dialog-warning">
         <Icon icon="solar:danger-triangle-linear" width="16" height="16" /> {{ $t('pgpKeyExpiredNote') }}
       </p>
       <p v-if="mismatch" class="pgp-dialog-warning">
@@ -83,7 +87,7 @@ import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
 import { usePgpStore } from '@/store/pgp.js'
-import { formatFingerprint, importPublicKey, normalizeKeyEmail } from '@/utils/pgp.js'
+import { formatFingerprint, normalizeKeyEmail } from '@/utils/pgp.js'
 import { pgpErrorMessage, readKeyFile, sharedAddressLines } from '@/utils/pgp-ui.js'
 import { formatDateTime } from '@/utils/day.js'
 
@@ -145,7 +149,7 @@ async function review() {
   busy.value = true
   error.value = ''
   try {
-    const reviewed = await importPublicKey(armored.value)
+    const reviewed = await store.reviewContact(armored.value)
     // Looked up before the user decides, so a key that claims another contact's
     // address is never added without being shown (review L1).
     overlaps.value = await store.sharedAddressesFor(reviewed)
@@ -163,7 +167,9 @@ async function add() {
   error.value = ''
   try {
     const added = await store.addContact(armored.value)
-    ElMessage({ message: t('pgpContactAdded', { emails: added.emails.join(', ') }), type: 'success', plain: true })
+    const emails = added.emails.join(', ')
+    const message = added.revoked ? t('pgpContactRevoked', { emails }) : t('pgpContactAdded', { emails })
+    ElMessage({ message, type: 'success', plain: true })
     emit('added', added)
     visible.value = false
   } catch (caught) {

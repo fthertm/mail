@@ -296,7 +296,7 @@ import {emailLatest, emailList, emailRead, emailThread} from "@/request/email.js
 import {Icon} from "@iconify/vue";
 import {useEmailStore} from "@/store/email.js";
 import {useAccountStore} from "@/store/account.js";
-import {formatCompactDate, formatDetailDate} from "@/utils/day.js";
+import {formatCompactDate, formatDateTime, formatDetailDate} from "@/utils/day.js";
 import {starAdd, starCancel} from "@/request/star.js";
 import {getExtName, formatBytes} from "@/utils/file-utils.js";
 import {fetchAttachmentBlob, fetchPrivateAttachment, resolvePrivateMailImages} from '@/utils/private-attachments.js'
@@ -534,10 +534,17 @@ const fileSignatures = reactive(new Map())
 
 /** The line under an attachment's name, when its signature is worth a word. */
 function signatureLineOf(att) {
-  const trust = attachmentTrust(att, fileSignatures.get(att.attId))
+  const fileSignature = fileSignatures.get(att.attId)
+  const trust = attachmentTrust(att, fileSignature)
   return attachmentTrustLine(
     trust,
-    {email: att.pgp?.senderEmail || '', vouched: att.textSignature?.status === SIGNATURE_STATUS.VALID},
+    {
+      email: att.pgp?.senderEmail || '',
+      vouched: att.textSignature?.status === SIGNATURE_STATUS.VALID,
+      // The key that signed the file may have been revoked, or have expired since.
+      signerKey: fileSignature?.signerKey || null,
+      formatDate: formatDateTime,
+    },
     t,
   )
 }

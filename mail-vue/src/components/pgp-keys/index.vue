@@ -128,6 +128,9 @@
             <small>{{ $t('pgpAddedOn', { date: formatDateTime(key.createTime) }) }}</small>
           </div>
           <span v-if="isProblem(key)" class="pgp-badge is-danger">{{ $t('pgpKeyNotUsed') }}</span>
+          <!-- A key its owner revoked, or that has expired, is listed but never encrypted to (review L2). -->
+          <span v-else-if="key.revoked" class="pgp-badge is-danger">{{ $t('pgpRevoked') }}</span>
+          <span v-else-if="key.expired" class="pgp-badge is-danger">{{ $t('pgpExpired') }}</span>
           <span class="pgp-actions">
             <el-tooltip v-if="key.status === 'ok'" :content="$t('pgpCopyFingerprint')" placement="top">
               <button class="nova-icon-button pgp-action pgp-copy-action" type="button" :aria-label="$t('pgpCopyFingerprint')" @click="copyFingerprint(key)">

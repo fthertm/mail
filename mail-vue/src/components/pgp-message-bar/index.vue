@@ -34,6 +34,8 @@
       <span class="pgp-reader-signature-text">{{ signatureLine.text }}</span>
       <span v-if="signatureLine.signedAt" class="pgp-reader-date">{{ signatureLine.signedAt }}</span>
       <button v-if="canAddKey" class="pgp-reader-link" type="button" @click="addKeyOpen = true">{{ $t('pgpAddKey') }}</button>
+      <!-- The key that made the signature has been revoked or has expired since: the signature may still check out, but not as plainly valid. -->
+      <span v-if="signatureLine.keyNote" class="pgp-reader-key-note" :class="`is-${signatureLine.keyNote.tone}`">{{ signatureLine.keyNote.text }}</span>
       <!-- The key that made the signature, in full: it is what the user compares with the fingerprint they verified. -->
       <span v-if="signatureLine.fingerprint" class="pgp-reader-fingerprint">
         {{ $t('pgpSigFingerprint', { fingerprint: signatureLine.fingerprint }) }}
@@ -54,7 +56,7 @@ import { Icon } from '@iconify/vue'
 import { usePgpStore } from '@/store/pgp.js'
 import { PGP_ERROR, PgpError, SIGNATURE_STATUS, formatFingerprint } from '@/utils/pgp.js'
 import { pgpMessageInfo, pgpView } from '@/utils/pgp-reader.js'
-import { isCancelled, pgpErrorMessage } from '@/utils/pgp-ui.js'
+import { isCancelled, pgpErrorMessage, signerKeyNote } from '@/utils/pgp-ui.js'
 import { formatDateTime } from '@/utils/day.js'
 import { fetchAttachmentBlob } from '@/utils/private-attachments.js'
 import AddContactDialog from '@/components/pgp-keys/add-contact-dialog.vue'
@@ -108,22 +110,26 @@ const signatureLine = computed(() => {
   }
   const signature = view.value.signature || {}
   const email = senderEmail.value
+  // The key behind the signature has been revoked, or has expired since (review L2).
+  const keyNote = signerKeyNote(signature, t, formatDateTime)
   switch (signature.status) {
     case SIGNATURE_STATUS.VALID: {
       // The signature vouches for the text inside the armor only. When the mail
       // carries more than that, "valid" must not read as "all of this is signed".
       const partial = Boolean(view.value.outside?.length)
+      const doubtful = partial || Boolean(keyNote)
       return {
-        tone: partial ? 'warning' : 'ok',
-        icon: partial ? 'solar:danger-triangle-linear' : 'solar:verified-check-linear',
+        tone: doubtful ? 'warning' : 'ok',
+        icon: doubtful ? 'solar:danger-triangle-linear' : 'solar:verified-check-linear',
         text: t(partial ? 'pgpSigValidPartial' : 'pgpSigValid', { email }),
         // So a message from long ago that is sent again does not pass for a new one.
         signedAt: signature.created ? t('pgpSigDate', { date: formatDateTime(signature.created) }) : '',
+        keyNote,
         fingerprint: signature.fingerprint ? formatFingerprint(signature.fingerprint) : '',
       }
     }
     case SIGNATURE_STATUS.INVALID:
-      return { tone: 'danger', icon: 'solar:danger-triangle-linear', text: t('pgpSigInvalid', { email }) }
+      return { tone: 'danger', icon: 'solar:danger-triangle-linear', text: t('pgpSigInvalid', { email }), keyNote }
     case SIGNATURE_STATUS.UNKNOWN:
       return { tone: 'warning', icon: 'solar:question-circle-linear', text: t('pgpSigUnknown', { email }) }
     default:
@@ -258,6 +264,13 @@ onMounted(() => {
 
 .pgp-reader-signature-text { min-width: 0; overflow-wrap: anywhere; }
 .pgp-reader-date { color: var(--nm-text-muted); font-size: 11px; }
+.pgp-reader-key-note {
+  flex: 1 1 100%;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  &.is-warning { color: var(--el-color-warning); }
+  &.is-danger { color: var(--nm-danger); }
+}
 .pgp-reader-fingerprint {
   flex: 1 1 100%;
   color: var(--nm-text-muted);

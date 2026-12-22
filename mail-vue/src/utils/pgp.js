@@ -555,15 +555,21 @@ export async function readStoredKey(armored) {
  * Validate a correspondent's key for the contact directory.
  *
  * A private key is refused (it would be pasted by mistake and must never reach
- * the server in that role), as is a revoked key or one with no usable address.
- * An expired key is accepted — the sender may renew it later — and the caller
- * warns about it.
+ * the server in that role), as is a key with no usable address. An expired key
+ * is accepted — the sender may renew it later — and the caller warns about it.
+ * A revoked key is refused unless `acceptRevoked` is set: the store sets it to
+ * take the revocation of a key it already holds, which is how the owner tells
+ * everyone to stop using it (review L2).
+ *
+ * @param {string} input an armored public key
+ * @param {{ acceptRevoked?: boolean }} [options]
  */
-export async function importPublicKey(input) {
+export async function importPublicKey(input, { acceptRevoked = false } = {}) {
   const info = await describePublicKey(input)
-  if (info.revoked) throw new PgpError(PGP_ERROR.KEY_REVOKED)
+  if (info.revoked && !acceptRevoked) throw new PgpError(PGP_ERROR.KEY_REVOKED)
   if (!info.emails.length) throw new PgpError(PGP_ERROR.KEY_NO_EMAIL)
-  if (!info.canEncrypt && !info.canSign && !info.expired) throw new PgpError(PGP_ERROR.KEY_NO_ENCRYPTION)
+  // A revoked key can neither encrypt nor sign any more: it is kept to say so.
+  if (!info.canEncrypt && !info.canSign && !info.expired && !info.revoked) throw new PgpError(PGP_ERROR.KEY_NO_ENCRYPTION)
   return info
 }
 
@@ -939,11 +945,48 @@ async function signatureTime(signature) {
 }
 
 /**
+ * Is the key that made a signature in good standing now? (review L2)
+ *
+ * OpenPGP.js judges a signature by the key as it was when the signature says it
+ * was made. A key that has expired since still verifies signatures dated inside
+ * its validity — a date whoever holds the key can choose — and a key its owner
+ * retired or superseded still verifies what it signed before that. Both are right
+ * to accept, and neither is right to show as plainly valid.
+ *
+ * It looks at the primary key and, when a subkey made the signature, at the
+ * subkey too: either one revoked or expired puts the signature in doubt.
+ *
+ * @param {object[]} keys the verification keys (OpenPGP.js key objects)
+ * @param {object} keyID the issuer key ID of the signature
+ * @returns {Promise<{ revoked: boolean, expired: boolean, expiresAt: string } | null>}
+ *   what is wrong with the key (`expiresAt` is the ISO time its validity ended, ''
+ *   unless `expired`), or `null` when the key is fine or is not among `keys`
+ */
+async function signerKeyProblem(keys, keyID) {
+  const now = new Date()
+  for (const key of keys) {
+    const [signing] = key.getKeys(keyID)
+    if (!signing) continue
+    const subkey = signing === key ? null : signing
+    const revoked =
+      (await key.isRevoked().catch(() => false)) || (subkey ? await subkey.isRevoked(null, null, now).catch(() => false) : false)
+    const ended = [await key.getExpirationTime().catch(() => null)]
+    if (subkey) ended.push(await subkey.getExpirationTime(now).catch(() => null))
+    const times = ended.filter((time) => time instanceof Date && time.getTime() <= now.getTime()).map((time) => time.getTime())
+    if (!revoked && !times.length) return null
+    return { revoked, expired: times.length > 0, expiresAt: times.length ? new Date(Math.min(...times)).toISOString() : '' }
+  }
+  return null
+}
+
+/**
  * Collapse the signatures of a message into one verdict.
  *
  * Priority is invalid > valid > unknown > none: a single bad signature taints
  * the message even if another one checks out, and a signature by a key the user
- * does not have is "unknown", never "valid".
+ * does not have is "unknown", never "valid". Among equals the one whose key is
+ * not in good standing (`signerKey`, see `signerKeyProblem`) is the one reported,
+ * so a warning is not hidden behind a signature that has none.
  */
 async function summarizeSignatures(signatures, verificationKeys) {
   if (!signatures?.length) return { status: SIGNATURE_STATUS.NONE }
@@ -969,7 +1012,13 @@ async function summarizeSignatures(signatures, verificationKeys) {
         reason,
       }
     }
-    if (!summary || STATUS_RANK[entry.status] > STATUS_RANK[summary.status]) summary = entry
+    const signerKey = await signerKeyProblem(verificationKeys, signature.keyID)
+    if (signerKey) entry.signerKey = signerKey
+    const better =
+      !summary ||
+      STATUS_RANK[entry.status] > STATUS_RANK[summary.status] ||
+      (entry.status === summary.status && entry.signerKey && !summary.signerKey)
+    if (better) summary = entry
   }
   return summary
 }

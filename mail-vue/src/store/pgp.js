@@ -142,6 +142,9 @@ const pendingContact = (row) => ({
   fingerprint: '',
   emails: [],
   notCarried: [],
+  // What the key says about itself once it has been read (review L2).
+  revoked: false,
+  expired: false,
   claimed: { fingerprint: row.fingerprint, emails: claimedEmails(row) },
 })
 
@@ -381,9 +384,39 @@ export const usePgpStore = defineStore('pgp', {
 
     /* ---------------------------------------------------------- contacts */
 
+    /**
+     * Read a key offered as a contact and decide whether it may be added.
+     *
+     * A revoked key is taken only when a contact with the same fingerprint is
+     * stored already: it is that key's revocation, and adding it replaces the
+     * stored copy, so the row says it is revoked, nothing is encrypted to it any
+     * more and its signatures carry a warning (review L2). A revoked key nobody has
+     * stored is refused: there is nothing to update, and a key that can not be used
+     * would only fill the list.
+     *
+     * @returns {Promise<object>} the facts of the key (see `importPublicKey`)
+     */
+    async reviewContact(armored) {
+      const info = await importPublicKey(armored, { acceptRevoked: true })
+      if (info.revoked && !(await this.hasContact(info))) throw new PgpError(PGP_ERROR.KEY_REVOKED)
+      return info
+    },
+
+    /**
+     * Is a contact with the fingerprint of `info` stored? Looked up by the key's
+     * addresses and read from the keys, as a lookup for sending is, so the answer
+     * is about a key that would be used, not a row the Worker merely lists.
+     */
+    async hasContact(info) {
+      const found = await this.lookupKeys(info.emails)
+      return Object.values(found)
+        .flat()
+        .some((row) => row.kind === 'contact' && row.fingerprint === info.fingerprint)
+    },
+
     /** Add a correspondent's public key to the directory. */
     async addContact(armored) {
-      const info = await importPublicKey(armored)
+      const info = await this.reviewContact(armored)
       try {
         await addPgpKey(toKeyPayload(info, 'contact'))
       } catch (error) {
@@ -490,6 +523,8 @@ export const usePgpStore = defineStore('pgp', {
             fingerprint: info.fingerprint,
             emails: info.emails,
             notCarried: row.claimed.emails.filter((email) => !info.emails.includes(email)),
+            revoked: info.revoked,
+            expired: info.expired,
           })
         }
         // Signed out, or the rows were listed again meanwhile (that starts a new check).

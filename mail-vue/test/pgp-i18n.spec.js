@@ -9,6 +9,7 @@ import {
   recipientProblemText,
   sharedAddressLines,
   sharedAddressSummary,
+  signerKeyNote,
 } from '../src/utils/pgp-ui.js'
 
 /**
@@ -198,3 +199,51 @@ describe('texts about keys that share an address', () => {
     expect(text).toContain(shortKeyId(mallory))
   })
 })
+
+// Review L2: what the reader adds under a signature whose key has been revoked or has expired.
+describe('texts about the key behind a signature', () => {
+  const revoked = { revoked: true, expired: false, expiresAt: '' }
+  const expired = { revoked: false, expired: true, expiresAt: '2020-12-31T00:00:00.000Z' }
+  const day = (time) => time.slice(0, 10)
+
+  it('has a note for a revoked key and one for an expired key, with its date filled in', () => {
+    expect(signerKeyNote({ signerKey: revoked }, translate, day)).toEqual({ tone: 'danger', text: en.pgpSigKeyRevoked })
+
+    const note = signerKeyNote({ signerKey: expired }, translate, day)
+    expect(note.tone).toBe('warning')
+    expect(note.text).toContain('2020-12-31')
+    expect(note.text).not.toMatch(PLACEHOLDER)
+    // Both at once: the worse one is said.
+    expect(signerKeyNote({ signerKey: { ...expired, revoked: true } }, translate, day).tone).toBe('danger')
+  })
+
+  it('has nothing to say about a signature whose key is fine', () => {
+    for (const signature of [null, undefined, {}, { status: 'valid' }, { signerKey: null }, { signerKey: { revoked: false, expired: false, expiresAt: '' } }]) {
+      expect(signerKeyNote(signature, translate, day), JSON.stringify(signature)).toBeNull()
+    }
+  })
+
+  it('does not call a file signed by a revoked or expired key plainly valid', () => {
+    const plain = attachmentTrustLine(ATTACHMENT_TRUST.SIGNED, { email: 'bob@example.com' }, translate)
+    expect(plain.tone).toBe('ok')
+
+    const lapsed = attachmentTrustLine(ATTACHMENT_TRUST.SIGNED, { email: 'bob@example.com', signerKey: expired, formatDate: day }, translate)
+    expect(lapsed.tone).toBe('warning')
+    expect(lapsed.text).toContain('bob@example.com')
+    expect(lapsed.text).toContain('2020-12-31')
+    expect(lapsed.text).not.toMatch(PLACEHOLDER)
+
+    const burned = attachmentTrustLine(ATTACHMENT_TRUST.SIGNED, { email: 'bob@example.com', signerKey: revoked }, translate)
+    expect(burned.tone).toBe('danger')
+    expect(burned.text).toContain(en.pgpSigKeyRevoked)
+  })
+
+  it('leaves the lines of the other attachment states as they were', () => {
+    for (const trust of Object.values(ATTACHMENT_TRUST).filter((state) => state !== ATTACHMENT_TRUST.SIGNED)) {
+      expect(attachmentTrustLine(trust, { email: 'bob@example.com', signerKey: revoked }, translate), trust).toEqual(
+        attachmentTrustLine(trust, { email: 'bob@example.com' }, translate),
+      )
+    }
+  })
+})
+

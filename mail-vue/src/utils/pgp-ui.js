@@ -84,19 +84,44 @@ export function pgpErrorMessage(error, t) {
 }
 
 /**
+ * What to add under a signature whose key is not in good standing now (review L2),
+ * or `null` when there is nothing to add. The status of the signature itself is
+ * not changed by it: a key retired by its owner or expired since still verifies
+ * what it signed before, but the reader should be told.
+ *
+ * @param {{ signerKey?: { revoked: boolean, expired: boolean, expiresAt: string } } | null} signature
+ *   a signature summary (see `decryptMessage`)
+ * @param {(key: string, params?: object) => string} t the vue-i18n translate function
+ * @param {(time: string) => string} formatDate how a date is shown to the reader
+ * @returns {{ tone: 'warning' | 'danger', text: string } | null}
+ */
+export function signerKeyNote(signature, t, formatDate) {
+  const problem = signature?.signerKey
+  if (!problem) return null
+  if (problem.revoked) return { tone: 'danger', text: t('pgpSigKeyRevoked') }
+  if (problem.expired) return { tone: 'warning', text: t('pgpSigKeyExpired', { date: formatDate(problem.expiresAt) }) }
+  return null
+}
+
+/**
  * The line under an attachment's name: how it stands against the signature on the
  * text of its mail (see `attachmentTrust`), or `null` when there is nothing to add.
  *
  * @param {string | null} trust one of `ATTACHMENT_TRUST`
- * @param {{ email?: string, vouched?: boolean }} context `email`: the sender;
- *   `vouched`: the text carries a valid signature
+ * @param {{ email?: string, vouched?: boolean, signerKey?: object | null, formatDate?: Function }} context
+ *   `email`: the sender; `vouched`: the text carries a valid signature;
+ *   `signerKey`: what is wrong with the key that signed the file, if anything (see
+ *   `signerKeyNote`; `formatDate` shows its date)
  * @param {(key: string, params?: object) => string} t the vue-i18n translate function
  * @returns {{ tone: 'ok' | 'warning' | 'danger' | 'muted', text: string } | null}
  */
-export function attachmentTrustLine(trust, { email = '', vouched = false } = {}, t) {
+export function attachmentTrustLine(trust, { email = '', vouched = false, signerKey = null, formatDate = String } = {}, t) {
   switch (trust) {
-    case ATTACHMENT_TRUST.SIGNED:
-      return { tone: 'ok', text: t('pgpSigValid', { email }) }
+    case ATTACHMENT_TRUST.SIGNED: {
+      const note = signerKeyNote({ signerKey }, t, formatDate)
+      const text = t('pgpSigValid', { email })
+      return note ? { tone: note.tone, text: `${text}. ${note.text}` } : { tone: 'ok', text }
+    }
     case ATTACHMENT_TRUST.OTHER_SIGNER:
       return { tone: 'warning', text: t('pgpAttOtherSigner') }
     case ATTACHMENT_TRUST.UNKNOWN_SIGNER:

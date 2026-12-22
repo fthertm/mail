@@ -3,7 +3,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { usePgpStore } from '@/store/pgp.js'
-import { PGP_ERROR, PGP_MAX_PUBLIC_KEY_CHARS, PgpError, SIGNATURE_STATUS, encryptBytes, encryptText, generateOwnKey, importPublicKey, loadOpenPgp, signText } from '@/utils/pgp.js'
+import { PGP_ERROR, PGP_MAX_PUBLIC_KEY_CHARS, PgpError, SIGNATURE_STATUS, encryptBytes, encryptText, generateOwnKey, importPublicKey, loadOpenPgp, readStoredKey, signText } from '@/utils/pgp.js'
 import { resetUserScopedCaches } from '@/utils/user-scoped-cache.js'
 
 // An in-memory stand-in for the Worker's /pgp routes, with the same contract:
@@ -538,6 +538,97 @@ describe('contacts and recipients', () => {
     expect(exported).toContain('BEGIN PGP PUBLIC KEY BLOCK')
     await createAlice()
     expect(await store.exportPublicKey(store.ownKeys[0])).toBe(store.ownKeys[0].publicKey)
+  })
+
+  // Review L2: a revocation could not be imported, so the key it revoked stayed in use.
+  describe('a key its owner has revoked', () => {
+    /** Carol's public key with her revocation certificate applied: what she publishes when it is lost. */
+    async function revokedCarol() {
+      const key = await openpgp.readKey({ armoredKey: carol.payload.publicKey })
+      return (await openpgp.revokeKey({ key, revocationCertificate: carol.revocationCertificate, format: 'armored' })).publicKey
+    }
+
+    it('is taken for a key that is stored: the row is replaced and says it is revoked', async () => {
+      await store.addContact(carol.payload.publicKey)
+      const info = await store.addContact(await revokedCarol())
+
+      expect(info).toMatchObject({ revoked: true, fingerprint: carol.payload.fingerprint })
+      // The same key, so the same row, now holding the revocation.
+      expect(server.rows).toHaveLength(1)
+      expect((await readStoredKey(server.rows[0].publicKey)).revoked).toBe(true)
+
+      await store.checkContacts()
+      expect(store.contacts).toHaveLength(1)
+      expect(store.contacts[0]).toMatchObject({ status: 'ok', fingerprint: carol.payload.fingerprint, revoked: true, expired: false })
+    })
+
+    it('is never encrypted to again', async () => {
+      await store.addContact(carol.payload.publicKey)
+      expect((await store.recipientStatus(['carol@example.net']))['carol@example.net'].state).toBe('ready')
+
+      await store.addContact(await revokedCarol())
+      expect((await store.recipientStatus(['carol@example.net']))['carol@example.net']).toEqual({
+        state: 'unusable',
+        keys: [],
+        reason: PGP_ERROR.KEY_REVOKED,
+      })
+    })
+
+    it('is shown to the dialog as a revocation, and uploads nothing until it is added', async () => {
+      await store.addContact(carol.payload.publicKey)
+      const adds = server.calls.add
+      const reviewed = await store.reviewContact(await revokedCarol())
+      expect(reviewed.revoked).toBe(true)
+      expect(server.calls.add).toBe(adds)
+    })
+
+    it('is refused when no such key is stored, and nothing is uploaded', async () => {
+      const revoked = await revokedCarol()
+      await expectCode(store.reviewContact(revoked), PGP_ERROR.KEY_REVOKED)
+      await expectCode(store.addContact(revoked), PGP_ERROR.KEY_REVOKED)
+      expect(server.calls.add).toBe(0)
+      expect(server.rows).toEqual([])
+    })
+
+    it('is not the revocation of another key that has the same address', async () => {
+      // Carol's key is stored. A revoked key for her address that is not hers must not
+      // pass for her revocation (and does not touch hers).
+      await store.addContact(carol.payload.publicKey)
+      const other = await generateOwnKey({ email: 'carol@example.net', passphrase: PASS })
+      const key = await openpgp.readKey({ armoredKey: other.payload.publicKey })
+      const { publicKey } = await openpgp.revokeKey({ key, revocationCertificate: other.revocationCertificate, format: 'armored' })
+
+      const adds = server.calls.add
+      await expectCode(store.addContact(publicKey), PGP_ERROR.KEY_REVOKED)
+      expect(server.calls.add).toBe(adds)
+      expect((await store.recipientStatus(['carol@example.net']))['carol@example.net'].state).toBe('ready')
+    })
+
+    it('leaves the other keys of the address in use, and only they are offered', async () => {
+      const successor = await generateOwnKey({ email: 'carol@example.net', passphrase: PASS })
+      await store.addContact(carol.payload.publicKey)
+      await store.addContact(successor.payload.publicKey)
+      await store.addContact(await revokedCarol())
+
+      const status = (await store.recipientStatus(['carol@example.net']))['carol@example.net']
+      expect(status.state).toBe('ready')
+      expect(status.candidates.map((candidate) => candidate.fingerprint)).toEqual([successor.payload.fingerprint])
+    })
+  })
+
+  // Review L2: a key that has expired still checks signatures dated inside its validity.
+  it('lists an expired contact as expired', async () => {
+    const old = await openpgp.generateKey({
+      userIDs: [{ email: 'old@example.com' }],
+      type: 'ecc',
+      curve: 'curve25519Legacy',
+      format: 'object',
+      date: new Date('2020-01-01'),
+      keyExpirationTime: 365 * 86_400,
+    })
+    await store.addContact(old.publicKey.armor())
+    await store.checkContacts()
+    expect(store.contacts[0]).toMatchObject({ status: 'ok', expired: true, revoked: false })
   })
 })
 

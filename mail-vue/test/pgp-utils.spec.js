@@ -536,6 +536,24 @@ describe('describePublicKey and importPublicKey', () => {
     const nameless = await rawKey({ userIDs: [{ name: 'No Mail' }] })
     await expectCode(importPublicKey(nameless.publicKey.armor()), PGP_ERROR.KEY_NO_EMAIL)
   })
+
+  // Review L2: the store takes a revocation for a key it already holds, so it must be able to read one.
+  it('takes a revoked key when asked to, and says that it is revoked', async () => {
+    const { publicKey } = await openpgp.revokeKey({ key: (await rawKey()).privateKey, format: 'object' })
+    await expectCode(importPublicKey(publicKey.armor(), { acceptRevoked: false }), PGP_ERROR.KEY_REVOKED)
+
+    const info = await importPublicKey(publicKey.armor(), { acceptRevoked: true })
+    expect(info).toMatchObject({ revoked: true, canEncrypt: false, canSign: false, expired: false, emails: ['raw@example.com'] })
+    // A revoked key is never usable for encryption, whatever the caller accepted.
+    expect(encryptionVerdict(info)).toEqual({ usable: false, reason: PGP_ERROR.KEY_REVOKED })
+  })
+
+  it('still wants an address on a revoked key, and refuses a private block', async () => {
+    const nameless = await rawKey({ userIDs: [{ name: 'No Mail' }] })
+    const { publicKey } = await openpgp.revokeKey({ key: nameless.privateKey, format: 'object' })
+    await expectCode(importPublicKey(publicKey.armor(), { acceptRevoked: true }), PGP_ERROR.KEY_NO_EMAIL)
+    await expectCode(importPublicKey(bob.payload.privateKey, { acceptRevoked: true }), PGP_ERROR.KEY_NOT_PUBLIC)
+  })
 })
 
 // Review M6: the Worker refuses a public key above its per-key cap, so the client says so
@@ -912,5 +930,95 @@ describe('signing and verifying', () => {
     expect(verified.signature.status).toBe(SIGNATURE_STATUS.VALID)
     expect(verified.text).toBe(wrapLongLines(paragraph))
     expect(Math.max(...verified.text.split('\n').map((line) => line.length))).toBeLessThanOrEqual(900)
+  })
+})
+
+// Review L2: OpenPGP.js judges a signature by the key as it was when the signature says it was made.
+// What the key is now (expired, revoked) must be reported beside the verdict, not lost.
+describe('signatures by a key that is no longer in good standing (review L2)', () => {
+  const DAY = 86_400_000
+  const signAt = async (signingKeys, text, date) =>
+    openpgp.sign({ message: await openpgp.createCleartextMessage({ text }), signingKeys, date })
+  const check = (armored, ...keys) => verifyCleartext({ armored, verificationKeys: keys.map((key) => key.toPublic().armor()) })
+  /** A key made on 1 January 2020 whose validity ends on 31 December 2020. */
+  const lapsed = (options = {}) => rawKey({ date: new Date('2020-01-01'), keyExpirationTime: 365 * 86_400, ...options })
+  const reason = (name) => openpgp.enums.reasonForRevocation[name]
+  const revokeAs = (key, name, date) => openpgp.revokeKey({ key, reasonForRevocation: { flag: reason(name), string: '' }, date, format: 'object' })
+
+  it('says nothing about a key in good standing', async () => {
+    const { privateKey } = await rawKey()
+    const { signature } = await check(await signAt(privateKey, 'fine'), privateKey)
+    expect(signature.status).toBe(SIGNATURE_STATUS.VALID)
+    expect(signature).not.toHaveProperty('signerKey')
+  })
+
+  it('a signature dated inside the validity of a key that has expired is valid, and the expiry is reported', async () => {
+    const { privateKey } = await lapsed()
+    const armored = await signAt(privateKey, 'back-dated', new Date('2020-06-01'))
+    const { signature } = await check(armored, privateKey)
+    expect(signature).toMatchObject({ status: SIGNATURE_STATUS.VALID, created: '2020-06-01T00:00:00.000Z' })
+    expect(signature.signerKey).toEqual({ revoked: false, expired: true, expiresAt: '2020-12-31T00:00:00.000Z' })
+  })
+
+  it('reports a signing subkey that has expired, though the primary key has not', async () => {
+    const { privateKey } = await rawKey({ date: new Date('2020-01-01'), subkeys: [{ sign: true, keyExpirationTime: 365 * 86_400 }] })
+    const armored = await signAt(privateKey, 'by the subkey', new Date('2020-06-01'))
+    const { signature } = await check(armored, privateKey)
+    expect(signature.status).toBe(SIGNATURE_STATUS.VALID)
+    expect(signature.signerKey).toEqual({ revoked: false, expired: true, expiresAt: '2020-12-31T00:00:00.000Z' })
+  })
+
+  it('reports a key its owner retired: what it signed before still verifies, with the revocation noted', async () => {
+    const { privateKey } = await rawKey({ date: new Date('2020-01-01') })
+    const before = await signAt(privateKey, 'before', new Date('2020-06-01'))
+    const after = await signAt(privateKey, 'after', new Date('2021-06-01'))
+    const { publicKey: retired } = await revokeAs(privateKey, 'keyRetired', new Date('2021-01-01'))
+
+    const old = (await check(before, retired)).signature
+    expect(old.status).toBe(SIGNATURE_STATUS.VALID)
+    expect(old.signerKey).toEqual({ revoked: true, expired: false, expiresAt: '' })
+    // Dated after the revocation, it is refused outright.
+    expect((await check(after, retired)).signature).toMatchObject({ status: SIGNATURE_STATUS.INVALID, signerKey: { revoked: true } })
+  })
+
+  it('reports a key that was revoked as compromised: invalid, and the revocation is the reason', async () => {
+    const { privateKey } = await rawKey({ date: new Date('2020-01-01') })
+    const armored = await signAt(privateKey, 'stolen', new Date('2020-06-01'))
+    const { publicKey: burned } = await revokeAs(privateKey, 'keyCompromised', new Date('2021-01-01'))
+    const { signature } = await check(armored, burned)
+    expect(signature).toMatchObject({ status: SIGNATURE_STATUS.INVALID, signerKey: { revoked: true } })
+    expect(signature.reason).toMatch(/revoked/i)
+  })
+
+  it('reports a signing subkey that was revoked, though the primary key was not', async () => {
+    const { privateKey } = await rawKey({ date: new Date('2020-01-01'), subkeys: [{ sign: true }] })
+    const armored = await signAt(privateKey, 'by the subkey', new Date('2020-06-01'))
+    const [subkey] = privateKey.subkeys
+    privateKey.subkeys = [await subkey.revoke(privateKey.keyPacket, { flag: reason('keyRetired'), string: '' }, new Date('2021-01-01'))]
+
+    expect(await privateKey.isRevoked()).toBe(false)
+    const { signature } = await check(armored, privateKey)
+    expect(signature.status).toBe(SIGNATURE_STATUS.VALID)
+    expect(signature.signerKey).toEqual({ revoked: true, expired: false, expiresAt: '' })
+  })
+
+  it('reports the signature whose key is in doubt among equally valid ones, in whatever order they come', async () => {
+    const good = await rawKey({ date: new Date('2020-01-01') })
+    const old = await lapsed({ userIDs: [{ email: 'old@example.com' }] })
+    for (const signingKeys of [[good.privateKey, old.privateKey], [old.privateKey, good.privateKey]]) {
+      const armored = await signAt(signingKeys, 'two signers', new Date('2020-06-01'))
+      const { signature } = await check(armored, good.privateKey, old.privateKey)
+      expect(signature.status).toBe(SIGNATURE_STATUS.VALID)
+      expect(signature.fingerprint).toBe(old.privateKey.getFingerprint().toUpperCase())
+      expect(signature.signerKey).toMatchObject({ expired: true })
+    }
+  })
+
+  it('has nothing to say about a signer it does not know', async () => {
+    const { privateKey } = await lapsed()
+    const stranger = await rawKey({ userIDs: [{ email: 'stranger@example.com' }] })
+    const { signature } = await check(await signAt(privateKey, 'who?', new Date('2020-06-01')), stranger.privateKey)
+    expect(signature.status).toBe(SIGNATURE_STATUS.UNKNOWN)
+    expect(signature).not.toHaveProperty('signerKey')
   })
 })

@@ -542,3 +542,60 @@ describe('attachments under a signed message (review M3)', () => {
     expect(attachmentWarning(att)).toBe('pgpAttachmentNotSigner')
   })
 })
+
+// Review L2: a revocation could not be imported, and a key that had expired still showed as plainly valid.
+describe('a key that has been revoked or has expired (review L2)', () => {
+  const clearSigned = (openpgp, signingKeys, text, date) =>
+    openpgp.createCleartextMessage({ text }).then((message) => openpgp.sign({ message, signingKeys, date }))
+  const viewOf = async (emailId, armored, from) => {
+    const message = { emailId, from: { email: from }, text: armored, attachments: [] }
+    const info = pgpMessageInfo(message)
+    await store.verifySigned({ emailId, armored: info.block.armored, senderEmail: from })
+    return pgpView(message, info, store)
+  }
+
+  it('F6: the revocation of a stored key is taken: nothing is encrypted to it and its signatures are refused', async () => {
+    const openpgp = await loadOpenPgp()
+    await store.addContact(carol.info.publicKey)
+    const key = await openpgp.readKey({ armoredKey: carol.info.publicKey })
+    const { publicKey: revoked } = await openpgp.revokeKey({ key, revocationCertificate: carol.revocationCertificate, format: 'armored' })
+
+    const taken = await store.addContact(revoked).then((info) => info.revoked, (error) => error.code)
+    const status = await store.recipientStatus(['carol@example.net'])
+    const stolen = await signText({ text: 'from whoever stole the key', signingKey: carol.unlocked })
+    const { signature } = await store.verifySigned({ emailId: 6, armored: stolen, senderEmail: 'carol@example.net' })
+
+    expect(taken).toBe(true)
+    expect(status['carol@example.net']).toMatchObject({ state: 'unusable', keys: [], reason: PGP_ERROR.KEY_REVOKED })
+    expect(signature).toMatchObject({ status: 'invalid', signerKey: { revoked: true } })
+    await expect(compose({ to: ['carol@example.net'] })).rejects.toMatchObject({ code: PGP_ERROR.RECIPIENTS_NOT_READY })
+  })
+
+  it('F6: a key its owner only retired keeps what it signed before valid, and says it has been revoked', async () => {
+    const openpgp = await loadOpenPgp()
+    const { privateKey, publicKey } = await openpgp.generateKey({ userIDs: [{ email: 'dave@example.org' }], date: new Date('2020-01-01'), format: 'object' })
+    await store.addContact(publicKey.armor())
+    const earlier = await clearSigned(openpgp, privateKey, 'sent in 2020', new Date('2020-06-01'))
+    const before = await viewOf(1, earlier, 'dave@example.org')
+    expect(before.signature).toMatchObject({ status: 'valid' })
+    expect(before.signature).not.toHaveProperty('signerKey')
+
+    const { publicKey: retired } = await openpgp.revokeKey({ key: privateKey, reasonForRevocation: { flag: openpgp.enums.reasonForRevocation.keyRetired, string: '' }, date: new Date('2021-01-01'), format: 'object' })
+    await store.addContact(retired.toPublic().armor())
+    const after = await viewOf(2, earlier, 'dave@example.org')
+    expect(after.signature).toMatchObject({ status: 'valid', created: '2020-06-01T00:00:00.000Z', signerKey: { revoked: true } })
+    expect((await store.recipientStatus(['dave@example.org']))['dave@example.org']).toMatchObject({ state: 'unusable', reason: PGP_ERROR.KEY_REVOKED })
+  })
+
+  it('F6b: a signature dated into the validity of a long-expired key is valid, and says the key has expired', async () => {
+    const openpgp = await loadOpenPgp()
+    const { privateKey, publicKey } = await openpgp.generateKey({ userIDs: [{ email: 'old@example.com' }], date: new Date('2020-01-01'), keyExpirationTime: 365 * 86_400, format: 'object' })
+    await store.addContact(publicKey.armor())
+    const backdated = await clearSigned(openpgp, privateKey, 'back-dated', new Date('2020-06-01'))
+
+    const { signature } = await viewOf(1, backdated, 'old@example.com')
+    expect(signature).toMatchObject({ status: 'valid', created: '2020-06-01T00:00:00.000Z' })
+    expect(signature.signerKey).toEqual({ revoked: false, expired: true, expiresAt: '2020-12-31T00:00:00.000Z' })
+  })
+})
+

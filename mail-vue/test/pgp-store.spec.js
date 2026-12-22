@@ -15,6 +15,8 @@ const server = vi.hoisted(() => ({
   failAdd: false,
   // Runs while a lookup is in flight (to lock the keys at an awkward moment).
   onLookup: null,
+  // Runs while a key is on its way to the server (to sign out at an awkward moment).
+  onAdd: null,
   calls: { list: 0, own: 0, lookup: [], add: 0, delete: 0 },
 }))
 
@@ -48,6 +50,7 @@ vi.mock('@/request/pgp.js', () => {
     },
     addPgpKey: async (payload) => {
       server.calls.add += 1
+      await server.onAdd?.()
       if (server.failAdd) throw { code: 500, message: 'boom' }
       const existing = server.rows.find((row) => row.fingerprint === payload.fingerprint)
       if (existing && existing.kind !== payload.kind) throw { code: 409, message: 'role' }
@@ -85,7 +88,7 @@ let carol
 beforeEach(async () => {
   setActivePinia(createPinia())
   store = usePgpStore()
-  Object.assign(server, { rows: [], nextId: 1, failAdd: false, onLookup: null, calls: { list: 0, own: 0, lookup: [], add: 0, delete: 0 } })
+  Object.assign(server, { rows: [], nextId: 1, failAdd: false, onLookup: null, onAdd: null, calls: { list: 0, own: 0, lookup: [], add: 0, delete: 0 } })
   openpgp ??= await loadOpenPgp()
   carol ??= await generateOwnKey({ name: 'Carol', email: 'carol@example.net', passphrase: PASS })
 })
@@ -310,6 +313,78 @@ describe('idle lock and logout', () => {
     await vi.waitFor(() => expect(store.unlockRequest).not.toBeNull())
     store.reset()
     await expectCode(pending, PGP_ERROR.CANCELLED)
+  })
+
+  // Review L3: working out a passphrase takes a moment, and the keys can be wiped
+  // before it is done. What it produced must not come back afterwards.
+  describe('a key that is still being unlocked when the keys are wiped', () => {
+    /** A quiet look at whether the key is held: it needs no passphrase when it is. */
+    const heldKey = (fingerprint) => store.ensureUnlocked({ fingerprints: [fingerprint], prompt: false })
+
+    it('is not put back after logout', async () => {
+      const { fingerprint } = await createAlice()
+      store.lock()
+
+      const unlocking = store.unlock(fingerprint, PASS)
+      store.reset()
+
+      await expectCode(unlocking, PGP_ERROR.KEY_LOCKED)
+      expect(store.unlocked).toEqual([])
+      // Nothing is left for whoever signs in next (the rows are listed again from the server).
+      await expectCode(heldKey(fingerprint), PGP_ERROR.KEY_LOCKED)
+      expect(store.unlocked).toEqual([])
+    })
+
+    it('is not put back after the user locked everything meanwhile', async () => {
+      const { fingerprint } = await createAlice()
+      store.lock()
+
+      const unlocking = store.unlock(fingerprint, PASS)
+      store.lock()
+
+      await expectCode(unlocking, PGP_ERROR.KEY_LOCKED)
+      expect(store.isUnlocked(fingerprint)).toBe(false)
+      await expectCode(heldKey(fingerprint), PGP_ERROR.KEY_LOCKED)
+    })
+
+    it('is a key that was unlocked as usual when nothing was wiped', async () => {
+      const { fingerprint } = await createAlice()
+      store.lock()
+      await store.unlock(fingerprint, PASS)
+      expect(store.isUnlocked(fingerprint)).toBe(true)
+      expect((await heldKey(fingerprint)).map((held) => held.fingerprint)).toEqual([fingerprint])
+    })
+
+    // The same holds for a key that was made, imported or re-protected: it is
+    // unlocked when the Worker has stored it, and logout can come in between.
+    it('is not handed to the next session when it was being created', async () => {
+      server.onAdd = async () => store.reset()
+      await expectCode(store.createKey({ name: 'Alice', email: 'alice@example.com', passphrase: PASS }), PGP_ERROR.CANCELLED)
+      server.onAdd = null
+
+      expect(store.unlocked).toEqual([])
+      await expectCode(store.ensureUnlocked({ prompt: false }), PGP_ERROR.KEY_LOCKED)
+    })
+
+    it('is not handed to the next session when it was being imported', async () => {
+      const raw = await openpgp.generateKey({ userIDs: [{ email: 'old@example.com' }], type: 'ecc', curve: 'curve25519Legacy', passphrase: 'weak', format: 'object' })
+      server.onAdd = async () => store.reset()
+      await expectCode(store.importKey({ armoredKey: raw.privateKey.armor(), currentPassphrase: 'weak', passphrase: PASS }), PGP_ERROR.CANCELLED)
+      server.onAdd = null
+
+      expect(store.unlocked).toEqual([])
+      await expectCode(store.ensureUnlocked({ prompt: false }), PGP_ERROR.KEY_LOCKED)
+    })
+
+    it('is not handed to the next session when its passphrase was being changed', async () => {
+      const { fingerprint } = await createAlice()
+      server.onAdd = async () => store.reset()
+      await expectCode(store.changePassphrase(fingerprint, PASS, 'a brand new passphrase'), PGP_ERROR.CANCELLED)
+      server.onAdd = null
+
+      expect(store.unlocked).toEqual([])
+      await expectCode(heldKey(fingerprint), PGP_ERROR.KEY_LOCKED)
+    })
   })
 })
 

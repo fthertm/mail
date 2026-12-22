@@ -74,6 +74,17 @@ let resetEpoch = 0
 let contactsGeneration = 0
 let contactCheck = null
 
+/**
+ * A key that was made, imported or re-protected is unlocked once the Worker has
+ * stored it. If the user signed out in between, it must not be handed to whoever
+ * signs in next: wipe it and give up (review L3).
+ */
+function refuseAfterSignOut(epoch, key) {
+  if (epoch === resetEpoch) return
+  wipeUnlockedKey(key)
+  throw new PgpError(PGP_ERROR.CANCELLED)
+}
+
 function armIdleTimer() {
   clearTimeout(idleTimer)
   idleTimer = null
@@ -267,7 +278,15 @@ export const usePgpStore = defineStore('pgp', {
     async unlock(fingerprint, passphrase) {
       const row = this.ownKeys.find((key) => key.fingerprint === fingerprint)
       if (!row) throw new PgpError(PGP_ERROR.NO_OWN_KEY)
+      // Working out the passphrase takes a moment. If the keys are wiped meanwhile
+      // (idle lock, "lock all", logout), the key it produced must not come back
+      // into a store that was just emptied (review L3).
+      const epoch = lockEpoch
       const key = await unlockOwnKey({ privateKey: row.privateKey, passphrase })
+      if (epoch !== lockEpoch) {
+        wipeUnlockedKey(key)
+        throw new PgpError(PGP_ERROR.KEY_LOCKED)
+      }
       // The Worker handed back this private key for this fingerprint; make sure
       // it really is that key before it is trusted for anything.
       if (key.getFingerprint().toUpperCase() !== fingerprint) {
@@ -333,6 +352,7 @@ export const usePgpStore = defineStore('pgp', {
     /* ----------------------------------------------------------- own keys */
 
     async createKey(options) {
+      const epoch = resetEpoch
       const generated = await generateOwnKey(options)
       try {
         await addPgpKey(generated.payload)
@@ -344,11 +364,13 @@ export const usePgpStore = defineStore('pgp', {
       }
       lookupCache.clear()
       await this.load(true)
+      refuseAfterSignOut(epoch, generated.unlocked)
       this.adoptUnlocked(generated.payload.fingerprint, generated.unlocked)
       return { info: generated.info, revocationCertificate: generated.revocationCertificate }
     },
 
     async importKey(options) {
+      const epoch = resetEpoch
       const imported = await importOwnKey(options)
       try {
         await addPgpKey(imported.payload)
@@ -358,6 +380,7 @@ export const usePgpStore = defineStore('pgp', {
       }
       lookupCache.clear()
       await this.load(true)
+      refuseAfterSignOut(epoch, imported.unlocked)
       this.adoptUnlocked(imported.payload.fingerprint, imported.unlocked)
       return imported.info
     },
@@ -365,6 +388,7 @@ export const usePgpStore = defineStore('pgp', {
     async changePassphrase(fingerprint, currentPassphrase, newPassphrase) {
       const row = this.ownKeys.find((key) => key.fingerprint === fingerprint)
       if (!row) throw new PgpError(PGP_ERROR.NO_OWN_KEY)
+      const epoch = resetEpoch
       const changed = await changeKeyPassphrase({ privateKey: row.privateKey, currentPassphrase, newPassphrase })
       try {
         await addPgpKey({
@@ -379,6 +403,7 @@ export const usePgpStore = defineStore('pgp', {
         throw serverError(error)
       }
       await this.load(true)
+      refuseAfterSignOut(epoch, changed.unlocked)
       this.adoptUnlocked(fingerprint, changed.unlocked)
     },
 

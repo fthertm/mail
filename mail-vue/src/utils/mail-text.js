@@ -24,10 +24,33 @@ const LINE = new Set(['div', 'tr', 'dl', 'dt', 'dd', 'header', 'footer', 'main',
 // content here (it is how the editor keeps runs of spaces).
 const HTML_SPACE = /[ \t\r\n\f]+/g
 
+// Drops the spaces and tabs in front of a paragraph marker or a line break, and
+// nothing else: `trimEnd` would take non-breaking spaces too, which are content
+// here. It is one pass on purpose. A pattern such as /[ \t]+\n/ starts over at
+// every character of a long run of tabs that no line break follows, so the time
+// grows with the square of the run (100,000 tabs took seconds).
+function trimBeforeBreaks(text) {
+  let out = ''
+  let copied = 0 // text.slice(0, copied) is in `out` already, or was dropped
+  let blanks = -1 // where the run of spaces and tabs that ends here began, or -1
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i]
+    if (char === ' ' || char === '\t') {
+      if (blanks < 0) blanks = i
+      continue
+    }
+    if (blanks >= 0 && (char === '\n' || char === PARA)) {
+      out += text.slice(copied, blanks)
+      copied = i
+    }
+    blanks = -1
+  }
+  return out + text.slice(copied)
+}
+
 function finalize(raw) {
-  return raw
-    .replace(/[ \t]*\u0001[ \t\n\u0001]*/g, '\n\n')
-    .replace(/[ \t]+\n/g, '\n')
+  return trimBeforeBreaks(raw)
+    .replace(/\u0001[ \t\n\u0001]*/g, '\n\n')
     .replace(/\n{3,}/g, '\n\n')
     .replace(/^\n+|\n+$/g, '')
 }

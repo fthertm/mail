@@ -3,6 +3,7 @@ import {
   buildMessagePreview,
   quotedTextToHtml,
   stripMarkdown,
+  stripQuotedPlainText,
   wrapHtmlQuotes,
 } from '../src/utils/quoted-text.js'
 
@@ -78,5 +79,71 @@ describe('body rendering helpers', () => {
   it('leaves an html body without a quote untouched', () => {
     const source = '<p>no quotes here</p>'
     expect(wrapHtmlQuotes(source, '…')).toBe(source)
+  })
+})
+
+// Review L4. The trims at the end of a line and of the new text started over at
+// every character of a long run, so the time grew with the square of the run:
+// 100,000 tabs took seconds, in the open message and in the collapsed cards of a
+// conversation alike. The limit is far above what one pass needs and far below
+// what they took.
+const LIMIT_MS = 500
+
+function timed(fn) {
+  const start = performance.now()
+  const result = fn()
+  return { result, took: performance.now() - start }
+}
+
+describe('plain text with long runs of whitespace (review L4)', () => {
+  const tabs = `a${'\t'.repeat(100_000)}x`
+
+  it('renders 100,000 tabs in the open message quickly and keeps them', () => {
+    const { result, took } = timed(() => quotedTextToHtml(tabs, '…'))
+
+    expect(result).toBe(`<div class="quote-plain">${tabs}</div>`)
+    expect(took).toBeLessThan(LIMIT_MS)
+  }, 120_000)
+
+  it('cuts the quoted history from 100,000 tabs quickly', () => {
+    const { result, took } = timed(() => stripQuotedPlainText(tabs))
+
+    expect(result).toBe(tabs)
+    expect(took).toBeLessThan(LIMIT_MS)
+  }, 120_000)
+
+  it('summarises 100,000 tabs for a collapsed card quickly', () => {
+    const { result, took } = timed(() => buildMessagePreview({ text: tabs }))
+
+    expect(result).toBe('a x')
+    expect(took).toBeLessThan(LIMIT_MS)
+  }, 120_000)
+
+  it('handles runs of spaces, blank lines and blank-looking lines the same way', () => {
+    const spaces = `a${' '.repeat(50_000)}x`
+    const blankLines = `a${'\n'.repeat(50_000)}x`
+    const blankish = `a${' \n'.repeat(25_000)}x`
+
+    for (const text of [spaces, blankLines, blankish]) {
+      const html = timed(() => quotedTextToHtml(text, '…'))
+      const stripped = timed(() => stripQuotedPlainText(text))
+
+      expect(html.result).toBe(`<div class="quote-plain">${text}</div>`)
+      expect(html.took).toBeLessThan(LIMIT_MS)
+      expect(stripped.took).toBeLessThan(LIMIT_MS)
+    }
+  }, 120_000)
+
+  it('still drops the spaces and tabs at the end of a line, and only those', () => {
+    expect(stripQuotedPlainText('one \t\ntwo  \n\n')).toBe('one\ntwo')
+    expect(stripQuotedPlainText('a \r\nb\t\r\n')).toBe('a\nb')
+    expect(stripQuotedPlainText('a \t b')).toBe('a \t b')
+    // A non-breaking space is no blank here: it stays at the end of an inner line.
+    expect(stripQuotedPlainText('a\u00a0\nb')).toBe('a\u00a0\nb')
+  })
+
+  it('still trims the end of the new text, but not its inside', () => {
+    expect(quotedTextToHtml('hello  \n\n \t\n', '…')).toBe('<div class="quote-plain">hello</div>')
+    expect(quotedTextToHtml('a \n\n b\u00a0\n> old', '…')).toContain('<div class="quote-plain">a \n\n b</div>')
   })
 })

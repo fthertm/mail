@@ -87,6 +87,33 @@ export function isQuotedPlainText(text) {
 }
 
 /**
+ * Drops the spaces and tabs that end a line, which is what `/[ \t]+$/gm` does.
+ * It is one pass on purpose: that pattern starts over at every character of a
+ * long run of tabs that does not end a line, so the time grows with the square
+ * of the run (100,000 tabs took seconds).
+ */
+function trimLineEnds(text) {
+    let out = ''
+    let copied = 0 // text.slice(0, copied) is in `out` already, or was dropped
+    let blanks = -1 // where the run of spaces and tabs that ends here began, or -1
+
+    for (let i = 0; i <= text.length; i++) {
+        const char = text[i] // undefined after the last character, which ends a line as well
+        if (char === ' ' || char === '\t') {
+            if (blanks < 0) blanks = i
+            continue
+        }
+        if (blanks >= 0 && (char === undefined || '\n\r\u2028\u2029'.includes(char))) {
+            out += text.slice(copied, blanks)
+            copied = i
+        }
+        blanks = -1
+    }
+
+    return out + text.slice(copied)
+}
+
+/**
  * Everything *before* the quoted history of a plain-text body.
  *
  * Stops at the first line that starts a quote — whether it is a ">" marker, an
@@ -102,7 +129,7 @@ export function stripQuotedPlainText(text) {
         kept.push(line)
     }
 
-    return kept.join('\n').replace(/[ \t]+$/gm, '').trim()
+    return trimLineEnds(kept.join('\n')).trim()
 }
 
 /** First non-empty paragraph, whitespace collapsed onto one line. */
@@ -356,7 +383,7 @@ export function quotedTextToHtml(text, label = '…') {
     const { head, quote } = splitPlainTextQuote(source)
 
     let html = ''
-    const headText = head.join('\n').replace(/\s+$/, '')
+    const headText = head.join('\n').trimEnd()
 
     if (headText.trim()) {
         html += `<div class="quote-plain">${escapeHtml(headText)}</div>`

@@ -69,6 +69,47 @@ Bring the draft.</pre></article></blockquote>`
   })
 })
 
+// Review L4. The clean-up patterns started over at every character of a long run
+// of spaces or tabs, so the time grew with the square of the run: 100,000 tabs took
+// seconds. The limit is far above what one pass needs and far below what they took.
+const LIMIT_MS = 500
+
+function timed(fn) {
+  const start = performance.now()
+  const result = fn()
+  return { result, took: performance.now() - start }
+}
+
+describe('htmlToMailText with long runs of whitespace (review L4)', () => {
+  it('flattens 100,000 tabs quickly and keeps them', () => {
+    const text = `a${'\t'.repeat(100_000)}x`
+    const { result, took } = timed(() => htmlToMailText(`<pre>${text}</pre>`))
+
+    expect(result).toBe(text)
+    expect(took).toBeLessThan(LIMIT_MS)
+  }, 120_000)
+
+  it('flattens a run of 100,000 plain spaces quickly (a link target can carry one)', () => {
+    const target = `https://example.com/${' '.repeat(100_000)}x`
+    const { result, took } = timed(() => htmlToMailText(`<a href="${target}">go</a>`))
+
+    expect(result).toBe(`go (${target})`)
+    expect(took).toBeLessThan(LIMIT_MS)
+  }, 120_000)
+
+  it('still drops the spaces and tabs in front of a line break or a paragraph', () => {
+    expect(htmlToMailText('<pre>a\t\t\nb\t\tc\t</pre>')).toBe('a\nb\t\tc')
+    expect(htmlToMailText('<p>one <br>two </p><p>three</p>')).toBe('one\ntwo\n\nthree')
+    // Each table cell adds two plain spaces: those between the cells stay, the pair after the last one goes.
+    expect(htmlToMailText('<table><tr><td>a</td><td></td><td>x</td></tr></table>')).toBe('a    x')
+  })
+
+  it('keeps a non-breaking space where a line ends: it is content, not a blank', () => {
+    expect(htmlToMailText('<p>a&nbsp;<br>b&nbsp;</p>')).toBe('a \nb ')
+    expect(htmlToMailText('<pre>a  \nb</pre>')).toBe('a  \nb')
+  })
+})
+
 describe('hasInlineImages', () => {
   it('notices a picture the user put into the message', () => {
     expect(hasInlineImages('<p>see<img src="data:image/png;base64,AAAA"></p>')).toBe(true)
